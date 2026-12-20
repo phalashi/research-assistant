@@ -150,7 +150,14 @@ async def test_llm_client_recovers_from_groq_tool_use_failed() -> None:
                                     "type": "function",
                                     "function": {
                                         "name": "submit_final_answer",
-                                        "arguments": '{"summary":"OK","claims":[],"gaps":[],"confidence":"high"}',
+                                        "arguments": json.dumps(
+                                            {
+                                                "summary": "OK",
+                                                "claims": [],
+                                                "gaps": [],
+                                                "confidence": "high",
+                                            }
+                                        ),
                                     },
                                 }
                             ],
