@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Research Assistant — Evidence-Grounded Chat</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%234f8cff'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-size='16' font-family='sans-serif' font-weight='bold' fill='white'%3ER%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
 </head>
 <body>
   <header class="topbar">
@@ -18,9 +18,6 @@
     </div>
     <div class="topbar-actions">
       <span id="session-badge" class="mono muted session-tag" title="Active conversation session ID"></span>
-      <button id="about-btn" class="btn btn-ghost" title="How it works & architecture overview">
-        About
-      </button>
       <button id="new-chat-btn" class="btn btn-primary" title="Start a fresh chat (clears conversation context, keeps shared Knowledge Base)">
         + New Chat
       </button>
@@ -32,39 +29,24 @@
     <section class="chat-column">
       <div id="chat-feed" class="chat-feed">
         <div class="empty-state" id="empty-state">
-          <div class="empty-badge">Evidence-Grounded Research</div>
           <h2>Ask a research question</h2>
           <p>
             Searches Wikipedia &amp; the web, verifies every claim against retrieved passages,
             and remembers context across follow-up questions.
           </p>
-          <div class="starter-grid">
-            <button class="starter-card" data-prompt="Tell me about Oracle">
-              <span class="starter-label">Company overview</span>
-              <span class="starter-text">Tell me about Oracle</span>
-            </button>
-            <button class="starter-card" data-prompt="How does quantum computing work?">
-              <span class="starter-label">Science &amp; tech</span>
-              <span class="starter-text">How does quantum computing work?</span>
-            </button>
-            <button class="starter-card" data-prompt="What is Birla AI?">
-              <span class="starter-label">Recent web topic</span>
-              <span class="starter-text">What is Birla AI?</span>
-            </button>
-          </div>
         </div>
       </div>
 
       <form id="chat-form" class="composer">
-        <div class="composer-shell">
+        <div class="composer-main">
           <input
             id="question-input"
             type="text"
-            placeholder='Suggestion: "Tell me about Oracle"'
+            placeholder="What is Birla AI? ..."
             autocomplete="off"
             required
           />
-          <button type="submit" class="btn btn-primary composer-send" id="send-btn">Send</button>
+          <button type="submit" class="btn btn-primary" id="send-btn">Send</button>
         </div>
         <details class="composer-advanced">
           <summary>Developer options</summary>
@@ -129,6 +111,23 @@
           </div>
         </details>
       </section>
+
+      <section class="panel about-panel">
+        <div class="panel-header">
+          <h3>About</h3>
+        </div>
+        <p class="about-text">
+          An evidence-grounded research assistant powered by <strong>FastAPI</strong>,
+          <strong>PostgreSQL 16 + pgvector</strong> (hybrid FTS &amp; cosine RRF),
+          and a stateless <strong>MCP</strong> web server.
+        </p>
+        <ul class="about-list">
+          <li><strong>Shared KB</strong>: Articles persist globally and are reused across chats.</li>
+          <li><strong>Continuous Chat</strong>: Follow-ups resolve context within a session; <em>+ New Chat</em> resets chat memory only.</li>
+          <li><strong>Independent Audit</strong>: Deterministically verifies citations, figures, and LLM confidence.</li>
+          <li><strong>Bounded &amp; Fault-Tolerant</strong>: Max 2 active runs, &le;3 searches/fetches, and HMAC webhook retries.</li>
+        </ul>
+      </section>
     </aside>
   </main>
 
@@ -145,6 +144,6 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

@@ -89,8 +89,8 @@
   function updateComposerPlaceholder() {
     els.questionInput.placeholder =
       turnState.size > 0
-        ? 'Ask a follow-up — e.g., "What were the last 3 CEOs there?"'
-        : 'Suggestion: "Tell me about Oracle"';
+        ? "Who are its founders? ..."
+        : "What is Birla AI? ...";
   }
 
   function startNewChat() {
