@@ -2,12 +2,33 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import asyncpg
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "migrations"
+
+
+def _normalize_asyncpg_dsn(raw_dsn: str) -> tuple[str, dict[str, Any]]:
+    """Strip libpq-only query params (e.g. Neon's channel_binding) and map sslmode for asyncpg."""
+    parsed = urlparse(raw_dsn)
+    params = parse_qsl(parsed.query, keep_blank_values=True)
+    kwargs: dict[str, Any] = {}
+    cleaned_params: list[tuple[str, str]] = []
+    for key, val in params:
+        lower_k = key.lower()
+        if lower_k == "channel_binding":
+            continue
+        if lower_k == "sslmode":
+            if val.lower() in {"require", "verify-ca", "verify-full"}:
+                kwargs["ssl"] = "require"
+            continue
+        cleaned_params.append((key, val))
+    cleaned_dsn = urlunparse(parsed._replace(query=urlencode(cleaned_params, doseq=True)))
+    return cleaned_dsn, kwargs
 
 
 class DatabasePool:
@@ -34,10 +55,12 @@ class DatabasePool:
     async def connect(self) -> None:
         if self._pool is not None:
             return
+        dsn, extra_kwargs = _normalize_asyncpg_dsn(self._dsn)
         self._pool = await asyncpg.create_pool(
-            dsn=self._dsn,
+            dsn=dsn,
             min_size=self._min_size,
             max_size=self._max_size,
+            **extra_kwargs,
         )
 
     async def close(self) -> None:

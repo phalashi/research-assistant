@@ -1,3 +1,13 @@
+---
+title: Research Assistant
+emoji: 🔎
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # Research Assistant
 
 An evidence-grounded, continuous-chat **Research Assistant** built with **FastAPI**, **PostgreSQL 16** (`asyncpg`, native `tsvector` GIN full-text search, `FOR UPDATE SKIP LOCKED`), the official **`mcp` Python SDK (`stdio`)**, **Server-Sent Events (SSE)**, and a **transactional HMAC webhook outbox**.
