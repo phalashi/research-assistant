@@ -7,11 +7,20 @@ from fastapi import FastAPI, Request, Response
 
 from app.api.routes_runs import router as runs_router
 from app.api.routes_system import router as system_router
+from app.api.routes_webhook_receiver import WebhookReceiverStore
+from app.api.routes_webhook_receiver import router as webhook_receiver_router
 from app.core.config import Settings
 from app.core.logging import configure_logging
 from app.core.utils import new_id
 from app.db.events import EventHub, EventStore
 from app.db.pool import DatabasePool
+from app.engine.llm import OpenAICompatLLMClient
+from app.engine.orchestrator import ResearchOrchestrator
+from app.engine.scheduler import ExecutionSlotScheduler
+from app.knowledge.ingestor import ArticleIngestor
+from app.knowledge.retriever import PassageRetriever
+from app.mcp_client import MCPWebClient
+from app.notifications.outbox import WebhookOutboxWorker
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -33,15 +42,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         hub = EventHub()
         event_store = EventStore(db, hub)
+        webhook_receiver = WebhookReceiverStore()
 
         app.state.settings = cfg
         app.state.db = db
         app.state.event_hub = hub
         app.state.event_store = event_store
+        app.state.webhook_receiver = webhook_receiver
+        app.state.scheduler = None
+        app.state.outbox_worker = None
+        app.state.mcp_client = None
+
+        mcp_client: MCPWebClient | None = None
+        scheduler: ExecutionSlotScheduler | None = None
+        outbox_worker: WebhookOutboxWorker | None = None
+
+        if cfg.ENABLE_BACKGROUND_WORKERS:
+            mcp_client = MCPWebClient(tavily_api_key=cfg.TAVILY_API_KEY)
+            await mcp_client.start()
+
+            outbox_worker = WebhookOutboxWorker(
+                settings=cfg,
+                db=db,
+                event_store=event_store,
+            )
+            llm_client = OpenAICompatLLMClient.from_settings(cfg)
+            ingestor = ArticleIngestor(db, event_store, mcp_client)
+            retriever = PassageRetriever(db)
+            orchestrator = ResearchOrchestrator(
+                settings=cfg,
+                db=db,
+                event_store=event_store,
+                llm_client=llm_client,
+                web_client=mcp_client,
+                ingestor=ingestor,
+                retriever=retriever,
+                on_run_finalized=outbox_worker.notify,
+            )
+            scheduler = ExecutionSlotScheduler(
+                settings=cfg,
+                db=db,
+                event_store=event_store,
+                run_executor=orchestrator.execute_run,
+            )
+            app.state.mcp_client = mcp_client
+            app.state.outbox_worker = outbox_worker
+            app.state.scheduler = scheduler
+
+            await outbox_worker.start()
+            await scheduler.start()
 
         try:
             yield
         finally:
+            if scheduler is not None:
+                await scheduler.stop()
+            if outbox_worker is not None:
+                await outbox_worker.stop()
+            if mcp_client is not None:
+                await mcp_client.close()
             await db.close()
 
     app = FastAPI(
@@ -61,6 +120,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(runs_router)
     app.include_router(system_router)
+    app.include_router(webhook_receiver_router)
     return app
 
 

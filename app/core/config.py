@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     ALLOW_LOCAL_CALLBACK: bool = True
 
     # Operational limits & intervals (overridable in tests)
+    ENABLE_BACKGROUND_WORKERS: bool = True
     MAX_QUEUE_DEPTH: int = 50
     QUEUE_FULL_RETRY_AFTER_SEC: int = 5
     SSE_KEEPALIVE_SEC: float = 15.0

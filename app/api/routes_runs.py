@@ -225,6 +225,10 @@ async def create_run(request: Request, payload: CreateRunRequest) -> Any:
     if created_event is not None:
         event_store.hub.publish(created_event)
 
+    scheduler = getattr(request.app.state, "scheduler", None)
+    if scheduler is not None:
+        scheduler.notify()
+
     return CreateRunResponse(
         run_id=new_run_id,
         request_id=request_id,
@@ -487,4 +491,75 @@ async def stream_run_events(
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+@router.post("/{run_id}/notifications/retry", response_model=NotificationSummary)
+async def retry_notification(request: Request, run_id: str) -> NotificationSummary:
+    db: DatabasePool = request.app.state.db
+    event_store: EventStore = request.app.state.event_store
+
+    async with db.pool.acquire() as conn:
+        async with conn.transaction():
+            notif = await conn.fetchrow(
+                "SELECT * FROM notification_outbox WHERE run_id = $1 FOR UPDATE;",
+                run_id,
+            )
+            if notif is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"No notification found for run '{run_id}'.",
+                )
+            if str(notif["status"]) == "DELIVERED":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Notification has already been delivered.",
+                )
+            refreshed = await conn.fetchrow(
+                """
+                UPDATE notification_outbox
+                SET status = 'PENDING',
+                    attempt_count = 0,
+                    next_attempt_at = NOW(),
+                    last_error = NULL,
+                    updated_at = NOW()
+                WHERE run_id = $1
+                RETURNING *;
+                """,
+                run_id,
+            )
+            assert refreshed is not None
+            evt = await event_store.insert_in_tx(
+                conn,
+                run_id=run_id,
+                event_type="NOTIFICATION_UPDATED",
+                payload={
+                    "notification_id": str(refreshed["notification_id"]),
+                    "status": "PENDING",
+                    "attempt_count": 0,
+                    "max_attempts": int(refreshed["max_attempts"]),
+                    "manual_retry": True,
+                },
+            )
+
+    event_store.hub.publish(evt)
+    outbox_worker = getattr(request.app.state, "outbox_worker", None)
+    if outbox_worker is not None:
+        outbox_worker.notify()
+
+    return NotificationSummary(
+        notification_id=str(refreshed["notification_id"]),
+        idempotency_key=str(refreshed["idempotency_key"]),
+        target_url=str(refreshed["target_url"]),
+        status=str(refreshed["status"]),
+        attempt_count=int(refreshed["attempt_count"]),
+        max_attempts=int(refreshed["max_attempts"]),
+        next_attempt_at=format_ts(refreshed["next_attempt_at"]),
+        last_http_status=(
+            int(refreshed["last_http_status"])
+            if refreshed["last_http_status"] is not None
+            else None
+        ),
+        last_error=str(refreshed["last_error"]) if refreshed["last_error"] else None,
+        delivered_at=format_ts(refreshed["delivered_at"]),
     )

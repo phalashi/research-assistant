@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from app.assessment import ProcessHealthStats, assess_research_run
 from app.core.config import Settings
+from app.core.security import sign_hmac_sha256
+from app.core.utils import new_id
 from app.db.events import EventStore
 from app.db.pool import DatabasePool
 from app.engine.budget import AtomicBudgetGuard
@@ -16,6 +19,7 @@ from app.engine.verifier import CitationVerifier
 from app.knowledge.ingestor import ArticleIngestor
 from app.knowledge.retriever import PassageRetriever, RunPassageRegistry
 from app.mcp_client import WebToolClient
+from app.notifications.outbox import build_webhook_payload
 
 DEFAULT_PROMPT_PATH = Path(__file__).resolve().parents[2] / "prompts" / "research_agent.md"
 
@@ -48,6 +52,7 @@ class ResearchOrchestrator:
         verifier: CitationVerifier | None = None,
         prompt_path: Path = DEFAULT_PROMPT_PATH,
         session_history_limit: int = 5,
+        on_run_finalized: Callable[[], None] | None = None,
     ) -> None:
         self._settings = settings
         self._db = db
@@ -59,6 +64,7 @@ class ResearchOrchestrator:
         self._verifier = verifier or CitationVerifier()
         self._prompt_text = prompt_path.read_text(encoding="utf-8")
         self._session_history_limit = session_history_limit
+        self._on_run_finalized = on_run_finalized
 
     @staticmethod
     def _compact_turn_messages(
@@ -491,6 +497,71 @@ class ResearchOrchestrator:
             citation_repair_used=repair_used,
         )
 
+    async def _enqueue_outbox_and_release_slot_in_tx(
+        self,
+        conn: Any,
+        *,
+        run_id: str,
+        status: str,
+        answer: dict[str, Any] | None,
+        assessment: dict[str, Any] | None,
+        error: dict[str, Any] | None,
+    ) -> None:
+        """Atomically insert notification_outbox row and release execution_slots."""
+        run_meta = await conn.fetchrow(
+            """
+            SELECT request_id, session_id, question, callback_url
+            FROM research_runs
+            WHERE run_id = $1;
+            """,
+            run_id,
+        )
+        if run_meta is not None:
+            payload = build_webhook_payload(
+                run_id=run_id,
+                request_id=str(run_meta["request_id"]),
+                session_id=str(run_meta["session_id"]) if run_meta["session_id"] else None,
+                question=str(run_meta["question"]),
+                status=status,
+                answer=answer,
+                assessment=assessment,
+                error=error,
+            )
+            payload_str = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+            signature = sign_hmac_sha256(
+                self._settings.WEBHOOK_HMAC_SECRET,
+                payload_str.encode("utf-8"),
+            )
+            await conn.execute(
+                """
+                INSERT INTO notification_outbox (
+                    notification_id, run_id, idempotency_key, target_url,
+                    payload_json, signature_header, status, max_attempts
+                )
+                VALUES ($1, $2, $3, $4, $5::jsonb, $6, 'PENDING', 5)
+                ON CONFLICT (run_id) DO NOTHING;
+                """,
+                new_id("ntf"),
+                run_id,
+                f"run_{run_id}",
+                str(run_meta["callback_url"]),
+                payload_str,
+                signature,
+            )
+
+        await conn.execute(
+            """
+            UPDATE execution_slots
+            SET run_id = NULL,
+                worker_id = NULL,
+                claimed_at = NULL,
+                heartbeat_at = NULL,
+                lease_expires_at = NULL
+            WHERE run_id = $1;
+            """,
+            run_id,
+        )
+
     async def _persist_success(
         self,
         *,
@@ -537,6 +608,14 @@ class ResearchOrchestrator:
                     json.dumps(answer),
                     json.dumps(assessment),
                 )
+                await self._enqueue_outbox_and_release_slot_in_tx(
+                    conn,
+                    run_id=run_id,
+                    status=status,
+                    answer=answer,
+                    assessment=assessment,
+                    error=None,
+                )
                 assess_evt = await self._event_store.insert_in_tx(
                     conn,
                     run_id=run_id,
@@ -567,6 +646,8 @@ class ResearchOrchestrator:
                 )
         self._event_store.hub.publish(assess_evt)
         self._event_store.hub.publish(done_evt)
+        if self._on_run_finalized is not None:
+            self._on_run_finalized()
         return RunOutcome(
             run_id=run_id,
             status=status,
@@ -600,6 +681,14 @@ class ResearchOrchestrator:
                     turns_used,
                     json.dumps(error),
                 )
+                await self._enqueue_outbox_and_release_slot_in_tx(
+                    conn,
+                    run_id=run_id,
+                    status="FAILED",
+                    answer=None,
+                    assessment=None,
+                    error=error,
+                )
                 fail_evt = await self._event_store.insert_in_tx(
                     conn,
                     run_id=run_id,
@@ -607,6 +696,8 @@ class ResearchOrchestrator:
                     payload=error,
                 )
         self._event_store.hub.publish(fail_evt)
+        if self._on_run_finalized is not None:
+            self._on_run_finalized()
         return RunOutcome(
             run_id=run_id,
             status="FAILED",

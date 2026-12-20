@@ -24,6 +24,7 @@ def test_settings() -> Settings:
     return Settings(
         DATABASE_URL=get_test_database_url(),
         RESET_DB_ON_STARTUP=True,
+        ENABLE_BACKGROUND_WORKERS=False,
         SSE_KEEPALIVE_SEC=0.2,
         MAX_QUEUE_DEPTH=50,
     )
