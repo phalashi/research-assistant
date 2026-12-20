@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -179,6 +180,10 @@ class OpenAICompatLLMClient:
     def model_name(self) -> str:
         return self._model
 
+    @property
+    def has_fallback(self) -> bool:
+        return bool(self._fallback_base_url and self._fallback_api_key and self._fallback_model)
+
     async def _post_completion(
         self,
         *,
@@ -189,6 +194,8 @@ class OpenAICompatLLMClient:
         tools: list[dict[str, Any]],
         tool_choice: str | dict[str, Any],
         used_fallback: bool,
+        allow_fast_failover: bool = False,
+        on_rate_limit: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> LLMResponse:
         if not api_key and "localhost" not in base_url and "127.0.0.1" not in base_url:
             raise RuntimeError(f"LLM_API_KEY is not configured for provider endpoint {base_url}.")
@@ -226,24 +233,51 @@ class OpenAICompatLLMClient:
                     raise RuntimeError(f"LLM HTTP request failed: {exc}") from exc
 
                 latency_ms = int((time.perf_counter() - t0) * 1000)
-                if resp.status_code == 429 or resp.status_code >= 500:
+                if resp.status_code in {413, 429} or resp.status_code >= 500:
                     last_error = RuntimeError(f"LLM HTTP {resp.status_code}: {resp.text[:300]}")
-                    if resp.status_code == 429:
+                    if resp.status_code in {413, 429}:
                         rate_limit_retries += 1
-                    if attempt < self._max_retries:
-                        retry_after = resp.headers.get("retry-after")
-                        delay = 1.5 * (2**attempt)
-                        if retry_after:
-                            try:
-                                delay = min(float(retry_after), 20.0)
-                            except ValueError:
-                                pass
-                        else:
-                            m = _RETRY_IN_RE.search(resp.text)
-                            if m:
-                                raw_val = float(m.group(1))
-                                secs = raw_val / 1000.0 if m.group(2).lower() == "ms" else raw_val
-                                delay = min(max(secs + 1.0, 1.5), 25.0)
+                    retry_after = resp.headers.get("retry-after")
+                    delay = 1.5 * (2**attempt)
+                    if retry_after:
+                        try:
+                            delay = min(float(retry_after), 20.0)
+                        except ValueError:
+                            pass
+                    else:
+                        m = _RETRY_IN_RE.search(resp.text)
+                        if m:
+                            raw_val = float(m.group(1))
+                            secs = raw_val / 1000.0 if m.group(2).lower() == "ms" else raw_val
+                            delay = min(max(secs + 1.0, 1.5), 25.0)
+
+                    # Fail over immediately instead of sleeping through a long TPM backoff.
+                    if allow_fast_failover and (
+                        resp.status_code == 413 or delay > 5.0 or attempt >= 1
+                    ):
+                        if on_rate_limit is not None:
+                            await on_rate_limit(
+                                {
+                                    "action": "failover",
+                                    "model": model,
+                                    "fallback_model": self._fallback_model,
+                                    "status_code": resp.status_code,
+                                    "retry_after_sec": round(delay, 1),
+                                }
+                            )
+                        raise last_error
+
+                    if attempt < self._max_retries and resp.status_code != 413:
+                        if on_rate_limit is not None:
+                            await on_rate_limit(
+                                {
+                                    "action": "retry",
+                                    "model": model,
+                                    "attempt": attempt + 1,
+                                    "status_code": resp.status_code,
+                                    "retry_after_sec": round(delay, 1),
+                                }
+                            )
                         await asyncio.sleep(delay)
                         continue
                     raise last_error
@@ -359,6 +393,7 @@ class OpenAICompatLLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         tool_choice: str | dict[str, Any] = "auto",
+        on_rate_limit: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> LLMResponse:
         try:
             return await self._post_completion(
@@ -369,9 +404,14 @@ class OpenAICompatLLMClient:
                 tools=tools,
                 tool_choice=tool_choice,
                 used_fallback=False,
+                allow_fast_failover=self.has_fallback,
+                on_rate_limit=on_rate_limit,
             )
         except Exception as primary_exc:
-            if self._fallback_base_url and self._fallback_api_key and self._fallback_model:
+            if self.has_fallback:
+                assert self._fallback_base_url is not None
+                assert self._fallback_api_key is not None
+                assert self._fallback_model is not None
                 logger.warning(
                     "Primary LLM failed (%s); falling back to %s (%s).",
                     primary_exc,
@@ -386,5 +426,7 @@ class OpenAICompatLLMClient:
                     tools=tools,
                     tool_choice=tool_choice,
                     used_fallback=True,
+                    allow_fast_failover=False,
+                    on_rate_limit=on_rate_limit,
                 )
             raise

@@ -8,9 +8,11 @@ from datetime import timedelta
 from typing import Any
 
 from app.core.config import Settings
+from app.core.security import sign_hmac_sha256
 from app.core.utils import new_id, utc_now
 from app.db.events import EventStore
 from app.db.pool import DatabasePool
+from app.notifications.outbox import build_webhook_payload
 
 logger = logging.getLogger(__name__)
 
@@ -31,12 +33,14 @@ class ExecutionSlotScheduler:
         event_store: EventStore,
         run_executor: Callable[[str], Awaitable[Any]],
         worker_id: str | None = None,
+        on_run_finalized: Callable[[], None] | None = None,
     ) -> None:
         self._settings = settings
         self._db = db
         self._event_store = event_store
         self._run_executor = run_executor
         self._worker_id = worker_id or new_id("wrk")
+        self._on_run_finalized = on_run_finalized
         self._wakeup = asyncio.Event()
         self._stop = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
@@ -68,6 +72,56 @@ class ExecutionSlotScheduler:
         if self._active_tasks:
             await asyncio.gather(*self._active_tasks, return_exceptions=True)
         self._active_tasks.clear()
+
+    async def _enqueue_failure_outbox_in_tx(
+        self,
+        conn: Any,
+        *,
+        run_id: str,
+        error: dict[str, Any],
+    ) -> None:
+        """Atomically enqueue a FAILED webhook notification so timed-out/reaped runs notify."""
+        run_meta = await conn.fetchrow(
+            """
+            SELECT request_id, session_id, question, callback_url
+            FROM research_runs
+            WHERE run_id = $1;
+            """,
+            run_id,
+        )
+        if run_meta is None:
+            return
+        payload = build_webhook_payload(
+            run_id=run_id,
+            request_id=str(run_meta["request_id"]),
+            session_id=str(run_meta["session_id"]) if run_meta["session_id"] else None,
+            question=str(run_meta["question"]),
+            status="FAILED",
+            answer=None,
+            assessment=None,
+            error=error,
+        )
+        payload_str = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+        signature = sign_hmac_sha256(
+            self._settings.WEBHOOK_HMAC_SECRET,
+            payload_str.encode("utf-8"),
+        )
+        await conn.execute(
+            """
+            INSERT INTO notification_outbox (
+                notification_id, run_id, idempotency_key, target_url,
+                payload_json, signature_header, status, max_attempts
+            )
+            VALUES ($1, $2, $3, $4, $5::jsonb, $6, 'PENDING', 5)
+            ON CONFLICT (run_id) DO NOTHING;
+            """,
+            new_id("ntf"),
+            run_id,
+            f"run_{run_id}",
+            str(run_meta["callback_url"]),
+            payload_str,
+            signature,
+        )
 
     async def reap_expired_slots(self) -> list[int]:
         """Reclaim any execution slots whose lease_expires_at has elapsed."""
@@ -118,6 +172,9 @@ class ExecutionSlotScheduler:
                         json.dumps(err),
                     )
                     if updated_run is not None:
+                        await self._enqueue_failure_outbox_in_tx(
+                            conn, run_id=stale_run_id, error=err
+                        )
                         evt = await self._event_store.insert_in_tx(
                             conn,
                             run_id=stale_run_id,
@@ -129,6 +186,8 @@ class ExecutionSlotScheduler:
 
         for evt in reaped_events:
             self._event_store.hub.publish(evt)
+        if reaped_events and self._on_run_finalized is not None:
+            self._on_run_finalized()
         return reaped_slots
 
     async def claim_next_slot(self) -> tuple[int, str] | None:
@@ -315,11 +374,14 @@ class ExecutionSlotScheduler:
                         slot_id,
                         run_id,
                     )
+                    await self._enqueue_failure_outbox_in_tx(conn, run_id=run_id, error=err)
                     fail_evt = await self._event_store.insert_in_tx(
                         conn, run_id=run_id, event_type="RUN_FAILED", payload=err
                     )
             if fail_evt is not None:
                 self._event_store.hub.publish(fail_evt)
+            if self._on_run_finalized is not None:
+                self._on_run_finalized()
         except asyncio.CancelledError:
             raise
         except Exception:

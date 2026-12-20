@@ -88,6 +88,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 db=db,
                 event_store=event_store,
                 run_executor=orchestrator.execute_run,
+                on_run_finalized=outbox_worker.notify,
             )
             app.state.mcp_client = mcp_client
             app.state.outbox_worker = outbox_worker

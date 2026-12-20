@@ -52,7 +52,8 @@ class Settings(BaseSettings):
     SCHEDULER_POLL_INTERVAL_SEC: float = 0.2
     OUTBOX_POLL_INTERVAL_SEC: float = 0.25
     OUTBOX_BACKOFF_SECONDS: tuple[float, ...] = (2.0, 4.0, 8.0, 12.0)
-    RUN_TIMEOUT_SEC: float = 90.0
+    RUN_TIMEOUT_SEC: float = 120.0
+    SOFT_DEADLINE_BUFFER_SEC: float = 25.0
 
     # Optional hosted demo guardrails
     DEMO_ACCESS_CODE: str | None = None

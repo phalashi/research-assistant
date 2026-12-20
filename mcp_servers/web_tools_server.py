@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
+import socket
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -18,13 +20,73 @@ TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 MEDIAWIKI_API_URL = "https://en.wikipedia.org/w/api.php"
 HTTP_TIMEOUT_SEC = 8.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MB cap
+MAX_REDIRECTS = 5
 USER_AGENT = "ResearchAssistantMCP/0.1 (+https://github.com/phalashi/research-assistant)"
+
+_BOILERPLATE_ATTR_RE = re.compile(
+    r"(?:^|[\s_-])(?:ad|ads|advert|advertisement|adslot|promo|cookie|consent|"
+    r"newsletter|subscribe|share|social|related|breadcrumb|sidebar|popup)(?:$|[\s_-])",
+    re.IGNORECASE,
+)
+_BOILERPLATE_TEXT_RE = re.compile(
+    r"^(?:advertisement|sponsored|subscribe\s+now|sign\s+up\s+for\s+our\s+newsletter|"
+    r"share\s+this(?:\s+article)?|read\s+more:?|follow\s+us\s+on)\b\.?$",
+    re.IGNORECASE,
+)
+_LEADING_AD_RE = re.compile(r"^(?:ADVERTISEMENT|SPONSORED)\s+", re.IGNORECASE)
+_BLOCKED_REDIRECT_HOSTS = {"localhost", "localhost.localdomain", "metadata.google.internal"}
 
 mcp = _MCPServer("web-tools")
 
 
 def _domain_of(url: str) -> str:
     return (urlparse(url).hostname or "").lower()
+
+
+def _validate_redirect_target(url: str) -> str | None:
+    """Return an error reason if a redirect hop targets a private/internal/disallowed host."""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return f"Unsupported redirect scheme '{parsed.scheme}'"
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return "Redirect URL missing hostname"
+    if host in _BLOCKED_REDIRECT_HOSTS or host.endswith((".local", ".internal")):
+        return f"Blocked internal redirect host '{host}'"
+    try:
+        ip = ipaddress.ip_address(host)
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return f"Blocked private/reserved redirect IP '{host}'"
+        return None
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return None
+    for info in infos:
+        ip_str = str(info[4][0]).split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return f"Redirect host '{host}' resolved to private/reserved IP '{ip_str}'"
+    return None
 
 
 def _strip_html_tags(raw: str) -> str:
@@ -57,8 +119,25 @@ def _parse_mediawiki_sections(extract: str) -> list[dict[str, str]]:
 def _extract_html_readable(html: str, url: str) -> tuple[str, list[dict[str, str]], str]:
     """Extract readable title, sections, and plain text from generic HTML."""
     soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style", "noscript", "nav", "footer", "aside", "header", "svg"]):
+    for tag in soup(
+        ["script", "style", "noscript", "nav", "footer", "aside", "header", "svg", "form"]
+    ):
         tag.decompose()
+
+    # Strip ad/cookie/share/promo containers while preserving primary document wrappers.
+    for tag in list(soup.find_all(["div", "section", "span", "p", "ul"])):
+        if tag.name in {"html", "body", "main", "article"} or tag.attrs is None:
+            continue
+        if tag.find(["main", "article"]) is not None:
+            continue
+        cls_val = " ".join(tag.get("class") or [])
+        id_val = str(tag.get("id") or "")
+        role_val = str(tag.get("role") or "")
+        if role_val.lower() in {"navigation", "banner", "complementary", "contentinfo"} or (
+            _BOILERPLATE_ATTR_RE.search(f"{cls_val} {id_val}")
+            and len(tag.get_text(" ", strip=True)) < 500
+        ):
+            tag.decompose()
 
     title = ""
     if soup.title and soup.title.string:
@@ -70,7 +149,7 @@ def _extract_html_readable(html: str, url: str) -> tuple[str, list[dict[str, str
     if not title:
         title = url
 
-    root = soup.find("main") or soup.find("article") or soup.body or soup
+    root = soup.find("article") or soup.find("main") or soup.body or soup
     sections: list[dict[str, str]] = []
     current_heading = "Overview"
     current_chunks: list[str] = []
@@ -80,7 +159,8 @@ def _extract_html_readable(html: str, url: str) -> tuple[str, list[dict[str, str
         if elem.name == "li" and elem.find("p") is not None:
             continue
         text = " ".join(elem.get_text(" ", strip=True).split()).rstrip("¶").strip()
-        if not text:
+        text = _LEADING_AD_RE.sub("", text).strip()
+        if not text or _BOILERPLATE_TEXT_RE.match(text):
             continue
         if elem.name in {"h1", "h2", "h3"}:
             if current_chunks:
@@ -337,8 +417,42 @@ def fetch_generic_webpage(
     """Fetch and extract readable text from any HTTP(S) webpage with Tavily fallback."""
 
     def _run(http: httpx.Client) -> dict[str, Any]:
-        resp = http.get(url, follow_redirects=True)
+        current_url = url
+        resp: httpx.Response | None = None
+        for _ in range(MAX_REDIRECTS + 1):
+            resp = http.get(current_url, follow_redirects=False)
+            if resp.status_code in {301, 302, 303, 307, 308}:
+                location = resp.headers.get("location")
+                if not location:
+                    break
+                next_url = urljoin(current_url, location)
+                ssrf_err = _validate_redirect_target(next_url)
+                if ssrf_err is not None:
+                    return {
+                        "requested_url": url,
+                        "final_url": current_url,
+                        "status_code": 403,
+                        "title": "",
+                        "sections": [],
+                        "text": "",
+                        "error": f"Redirect blocked by SSRF policy: {ssrf_err}",
+                    }
+                current_url = next_url
+                continue
+            break
+
+        assert resp is not None
         final_url = str(resp.url)
+        if resp.status_code in {301, 302, 303, 307, 308}:
+            return {
+                "requested_url": url,
+                "final_url": final_url,
+                "status_code": 508,
+                "title": "",
+                "sections": [],
+                "text": "",
+                "error": f"Too many redirects (>{MAX_REDIRECTS}) fetching {url}",
+            }
         if resp.status_code >= 400:
             fallback = tavily_extract(url, api_key=api_key, client=http)
             if fallback is not None:
@@ -389,6 +503,14 @@ def fetch_generic_webpage(
         fallback = tavily_extract(url, api_key=api_key, client=client)
         if fallback is not None:
             return fallback
+        err_str = str(exc)
+        if (
+            "getaddrinfo failed" in err_str.lower()
+            or "name or service not known" in err_str.lower()
+        ):
+            friendly_err = f"DNS resolution failed for host '{_domain_of(url)}'."
+        else:
+            friendly_err = f"HTTP fetch failed: {err_str}"
         return {
             "requested_url": url,
             "final_url": url,
@@ -396,7 +518,7 @@ def fetch_generic_webpage(
             "title": "",
             "sections": [],
             "text": "",
-            "error": f"HTTP fetch failed: {exc}",
+            "error": friendly_err,
         }
 
 

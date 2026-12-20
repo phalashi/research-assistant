@@ -130,18 +130,53 @@ def canonicalize_and_validate_url(
     return CanonicalURL(url=canonical, domain=host, is_wikipedia=False)
 
 
+def _hard_split(text: str, max_chars: int) -> list[str]:
+    """Split an unpunctuated oversized text block on word boundaries."""
+    words = text.split()
+    pieces: list[str] = []
+    buf = ""
+    for word in words:
+        if len(word) > max_chars:
+            if buf:
+                pieces.append(buf)
+                buf = ""
+            for i in range(0, len(word), max_chars):
+                pieces.append(word[i : i + max_chars])
+        elif buf and len(buf) + len(word) + 1 > max_chars:
+            pieces.append(buf)
+            buf = word
+        else:
+            buf = f"{buf} {word}".strip()
+    if buf:
+        pieces.append(buf)
+    return pieces
+
+
+def _overlap_tail(text: str, overlap_chars: int) -> str:
+    """Return a clean sentence/word-aligned trailing overlap slice."""
+    if overlap_chars <= 0 or len(text) <= overlap_chars:
+        return ""
+    sentences = re.split(r"(?<=[.!?])\s+", text.strip())
+    if len(sentences) > 1 and len(sentences[-1]) <= overlap_chars + 40:
+        return sentences[-1].strip()
+    tail = text[-overlap_chars:].strip()
+    space_idx = tail.find(" ")
+    return tail[space_idx + 1 :].strip() if space_idx != -1 else tail
+
+
 def chunk_article(
     *,
     sections: list[dict[str, Any]],
     fallback_text: str,
     max_chars: int = 750,
+    overlap_chars: int = 120,
+    min_chunk_chars: int = 40,
 ) -> list[PassageChunk]:
-    """Deterministically chunk article sections into searchable passages."""
+    """Deterministically chunk article sections with sentence overlap and hard-split fallback."""
     source_sections = sections or (
         [{"heading": "Overview", "text": fallback_text}] if fallback_text.strip() else []
     )
-    chunks: list[PassageChunk] = []
-    idx = 0
+    raw_chunks: list[tuple[str, str]] = []
 
     for sec in source_sections:
         heading = str(sec.get("heading") or "Overview").strip()[:200]
@@ -149,40 +184,43 @@ def chunk_article(
         if not text:
             continue
         paragraphs = [p.strip() for p in re.split(r"\n{2,}", text) if p.strip()]
-        current = ""
+        units: list[str] = []
         for para in paragraphs:
-            if len(para) > max_chars:
-                if current:
-                    chunks.append(PassageChunk(idx, heading, current))
-                    idx += 1
-                    current = ""
-                # Split overly long paragraph on sentence boundaries.
-                sentences = re.split(r"(?<=[.!?])\s+", para)
-                sent_buf = ""
-                for sent in sentences:
-                    if sent_buf and len(sent_buf) + len(sent) + 1 > max_chars:
-                        chunks.append(PassageChunk(idx, heading, sent_buf))
-                        idx += 1
-                        sent_buf = sent
-                    else:
-                        sent_buf = f"{sent_buf} {sent}".strip()
-                if sent_buf:
-                    chunks.append(PassageChunk(idx, heading, sent_buf))
-                    idx += 1
+            if len(para) <= max_chars:
+                units.append(para)
                 continue
+            for sent in re.split(r"(?<=[.!?])\s+", para):
+                sent = sent.strip()
+                if not sent:
+                    continue
+                if len(sent) > max_chars:
+                    units.extend(_hard_split(sent, max_chars))
+                else:
+                    units.append(sent)
 
-            if current and len(current) + len(para) + 2 > max_chars:
-                chunks.append(PassageChunk(idx, heading, current))
-                idx += 1
-                current = para
+        current = ""
+        for unit in units:
+            if current and len(current) + len(unit) + 2 > max_chars:
+                raw_chunks.append((heading, current))
+                tail = _overlap_tail(current, overlap_chars)
+                if tail and len(tail) + len(unit) + 1 <= max_chars:
+                    current = f"{tail} {unit}".strip()
+                else:
+                    current = unit
             else:
-                current = f"{current}\n\n{para}".strip()
+                sep = "\n\n" if current else ""
+                current = f"{current}{sep}{unit}".strip()
 
         if current:
-            chunks.append(PassageChunk(idx, heading, current))
-            idx += 1
+            raw_chunks.append((heading, current))
 
-    return chunks
+    # Filter out tiny noise chunks unless filtering would leave zero chunks.
+    filtered = [(h, c) for h, c in raw_chunks if len(c) >= min_chunk_chars]
+    final_pairs = filtered if filtered else raw_chunks
+    return [
+        PassageChunk(chunk_index=i, section_title=heading, content=content)
+        for i, (heading, content) in enumerate(final_pairs)
+    ]
 
 
 class ArticleIngestor:
@@ -424,12 +462,30 @@ class ArticleIngestor:
 
         if already_ready_row is not None:
             art_id = str(already_ready_row["article_id"])
+            async with self._db.pool.acquire() as conn:
+                passage_count = int(
+                    await conn.fetchval(
+                        "SELECT COUNT(*) FROM passages WHERE article_id = $1;",
+                        art_id,
+                    )
+                    or 0
+                )
             await self._record_run_article(
                 run_id=run_id,
                 article_id=art_id,
                 requested_url=requested_url,
                 resolution_mode="REUSED_CACHE",
                 budget_charged=False,
+            )
+            await self._event_store.append(
+                run_id,
+                "ARTICLE_REUSED_CACHE",
+                {
+                    "article_id": art_id,
+                    "canonical_url": str(already_ready_row["canonical_url"]),
+                    "title": str(already_ready_row["title"] or ""),
+                    "requested_url": requested_url,
+                },
             )
             return IngestionResult(
                 ok=True,
@@ -439,6 +495,7 @@ class ArticleIngestor:
                 is_wikipedia=bool(already_ready_row["is_wikipedia"]),
                 resolution_mode="REUSED_CACHE",
                 budget_charged=False,
+                passage_count=passage_count,
             )
 
         if not is_leader:

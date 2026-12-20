@@ -1,9 +1,15 @@
 (() => {
   const genId = (prefix) => `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  const STORAGE_KEY = "ra_active_session_id";
+  const TERMINAL_RUN_STATES = new Set(["COMPLETED", "COMPLETED_WITH_GAPS", "FAILED"]);
+  const TERMINAL_NOTIF_STATES = new Set(["DELIVERED", "FAILED"]);
 
-  let activeSessionId = genId("sess");
+  let activeSessionId = localStorage.getItem(STORAGE_KEY) || genId("sess");
+  localStorage.setItem(STORAGE_KEY, activeSessionId);
+
   const openStreams = new Map();
   const turnState = new Map();
+  let cachedKbArticles = [];
 
   const els = {
     healthPill: document.getElementById("health-pill"),
@@ -16,7 +22,10 @@
     requestIdInput: document.getElementById("request-id-input"),
     callbackUrlInput: document.getElementById("callback-url-input"),
     demoCodeInput: document.getElementById("demo-code-input"),
+    sessionsList: document.getElementById("sessions-list"),
+    sessionsCount: document.getElementById("sessions-count"),
     slotsList: document.getElementById("slots-list"),
+    kbFilter: document.getElementById("kb-filter"),
     kbList: document.getElementById("kb-list"),
     kbCount: document.getElementById("kb-count"),
     receiverMode: document.getElementById("receiver-mode"),
@@ -26,6 +35,7 @@
     modalTitle: document.getElementById("modal-title"),
     modalBody: document.getElementById("modal-body"),
     modalClose: document.getElementById("modal-close"),
+    toastContainer: document.getElementById("toast-container"),
   };
 
   function esc(str) {
@@ -34,6 +44,16 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function showToast(message, variant = "info") {
+    const el = document.createElement("div");
+    el.className = `toast ${variant}`;
+    el.textContent = message;
+    els.toastContainer.appendChild(el);
+    setTimeout(() => {
+      el.remove();
+    }, 4500);
   }
 
   function statusPillClass(status) {
@@ -49,6 +69,15 @@
 
   function updateSessionBadge() {
     els.sessionBadge.textContent = `Session: ${activeSessionId}`;
+    localStorage.setItem(STORAGE_KEY, activeSessionId);
+  }
+
+  function closeStream(runId) {
+    const es = openStreams.get(runId);
+    if (es) {
+      es.close();
+      openStreams.delete(runId);
+    }
   }
 
   function closeAllStreams() {
@@ -66,9 +95,10 @@
     els.chatFeed.appendChild(els.emptyState);
     els.emptyState.style.display = "block";
     els.questionInput.focus();
+    refreshSystemPanels();
   }
 
-  function ensureTurnCard(runId, question, requestId, status) {
+  function ensureTurnCard(runId, question, requestId, status, createdAt = null) {
     els.emptyState.style.display = "none";
     let card = document.getElementById(`turn-${runId}`);
     if (!card) {
@@ -83,6 +113,8 @@
         question,
         requestId,
         status,
+        startedMs: createdAt ? Date.parse(createdAt) || Date.now() : Date.now(),
+        liveNote: status === "QUEUED" ? "Waiting for an available execution slot..." : "Researching...",
         events: [],
         detail: null,
       });
@@ -98,6 +130,7 @@
 
     const d = st.detail;
     const status = d ? d.status : st.status;
+    const isActive = !TERMINAL_RUN_STATES.has(status);
     const budgets = d?.budgets;
 
     const budgetHtml = budgets
@@ -106,6 +139,15 @@
            <span>Fetches: <strong>${budgets.fetches_used}/${budgets.fetches_max}</strong></span>
            <span>Failures: <strong>${budgets.fetch_failures}/${budgets.fetch_failures_max}</strong></span>
            <span>Turns: <strong>${budgets.turns_used}/${budgets.turns_max}</strong></span>
+         </div>`
+      : "";
+
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - st.startedMs) / 1000));
+    const liveHtml = isActive
+      ? `<div class="live-status">
+           <span class="spinner"></span>
+           <span>${esc(st.liveNote)}</span>
+           <span class="mono muted" style="margin-left:auto;">${elapsedSec}s</span>
          </div>`
       : "";
 
@@ -134,6 +176,12 @@
         if (t === "PASSAGES_RETRIEVED") {
           return `<span class="event-chip">KB Retrieve (${p.count}): "${esc(p.query)}"</span>`;
         }
+        if (t === "LLM_RATE_LIMITED") {
+          if (p.action === "failover") {
+            return `<span class="event-chip warn">Rate Limit → Failover (${esc(p.fallback_model)})</span>`;
+          }
+          return `<span class="event-chip warn">Rate Limit (${p.status_code}) · retry in ${p.retry_after_sec}s</span>`;
+        }
         if (t === "CITATION_REPAIR_REQUESTED") {
           return `<span class="event-chip fail">Citation Repair Requested</span>`;
         }
@@ -144,17 +192,31 @@
 
     let bodyHtml = "";
     if (d?.error) {
-      bodyHtml = `<div class="alert-err"><strong>Run Error (${esc(d.error.code)}):</strong> ${esc(d.error.message)}</div>`;
+      bodyHtml = `
+        <div class="alert-err">
+          <strong>Run Error (${esc(d.error.code)}):</strong> ${esc(d.error.message)}
+          <div style="margin-top:8px;">
+            <button class="btn btn-sm btn-primary" data-retry-question="${esc(runId)}">Retry Question</button>
+          </div>
+        </div>`;
     } else if (d?.answer) {
       const ans = d.answer;
       const claimsHtml = (ans.claims || [])
-        .map((c) => `<li>${esc(c.text)} <span class="mono muted">${esc((c.citations || []).join(", "))}</span></li>`)
+        .map((c) => {
+          const pills = (c.citations || [])
+            .map(
+              (h) =>
+                `<button type="button" class="cite-pill" data-cite-run="${esc(runId)}" data-cite-handle="${esc(h)}">[${esc(h)}]</button>`
+            )
+            .join("");
+          return `<li>${esc(c.text)} ${pills}</li>`;
+        })
         .join("");
       const citesHtml = (ans.citations || [])
         .map(
           (c) =>
             `<li>
-               <span class="mono">[${esc(c.handle)}]</span>
+               <button type="button" class="cite-pill" data-cite-run="${esc(runId)}" data-cite-handle="${esc(c.handle)}">[${esc(c.handle)}]</button>
                <span class="pill ${c.is_wikipedia ? "pill-wiki" : "pill-web"}">${c.is_wikipedia ? "Wiki" : "Web"}</span>
                <a href="${esc(c.canonical_url)}" target="_blank" rel="noopener">${esc(c.title)}</a>
                <span class="muted">(${esc(c.section_title)})</span>
@@ -173,14 +235,19 @@
           ? `<div class="alert-warn"><strong>Overconfidence Warning:</strong> ${esc(conf.verdict_note)}</div>`
           : `<p class="muted">${esc(conf.verdict_note || "")}</p>`;
         const auditsHtml = (a.claim_audits || [])
-          .map(
-            (ca) =>
-              `<li>
-                 <span class="pill ${ca.support_strength === "strong" ? "pill-ok" : ca.support_strength === "partial" ? "pill-warn" : "pill-err"}">${esc(ca.support_strength)}</span>
-                 Claim #${ca.claim_index + 1} (overlap ${Math.round((ca.overlap_ratio || 0) * 100)}%)
-                 ${ca.unsupported_figures?.length ? `<span class="pill pill-err">UNSUPPORTED: ${esc(ca.unsupported_figures.join(", "))}</span>` : ""}
-               </li>`
-          )
+          .map((ca) => {
+            const unsup = ca.unsupported_figures?.length
+              ? `<span class="pill pill-err">UNSUPPORTED: ${esc(ca.unsupported_figures.join(", "))}</span>`
+              : "";
+            const misattr = ca.misattributed_figures?.length
+              ? `<span class="pill pill-warn">SEE ${esc(ca.misattributed_figures.map((m) => `${m.figure}→${m.found_in}`).join(", "))}</span>`
+              : "";
+            return `<li>
+               <span class="pill ${ca.support_strength === "strong" ? "pill-ok" : ca.support_strength === "partial" ? "pill-warn" : "pill-err"}">${esc(ca.support_strength)}</span>
+               Claim #${ca.claim_index + 1} (overlap ${Math.round((ca.overlap_ratio || 0) * 100)}%)
+               ${unsup} ${misattr}
+             </li>`;
+          })
           .join("");
         const sysGapsHtml = (a.coverage?.system_gaps || []).length
           ? `<h4>System-Detected Gaps</h4><ul>${a.coverage.system_gaps.map((g) => `<li>${esc(g)}</li>`).join("")}</ul>`
@@ -231,15 +298,21 @@
         </div>`;
     }
 
+    const copyBtn = d?.answer
+      ? `<button class="btn btn-sm" data-copy-md="${esc(runId)}">Copy MD</button>`
+      : "";
+
     card.innerHTML = `
       <div class="turn-header">
         <div class="turn-question">${esc(st.question)}</div>
         <div class="turn-meta">
           <span class="pill ${statusPillClass(status)}">${esc(status)}</span>
           <span class="mono muted">${esc(runId)}</span>
+          ${copyBtn}
           <button class="btn btn-sm" data-debug-run="${esc(runId)}">Debug</button>
         </div>
       </div>
+      ${liveHtml}
       ${budgetHtml}
       ${timelineHtml ? `<div class="timeline">${timelineHtml}</div>` : ""}
       ${bodyHtml}
@@ -256,6 +329,12 @@
       st.detail = data;
       st.status = data.status;
       renderTurnCard(runId);
+      if (
+        TERMINAL_RUN_STATES.has(data.status) &&
+        (!data.notification || TERMINAL_NOTIF_STATES.has(data.notification.status))
+      ) {
+        closeStream(runId);
+      }
     }
   }
 
@@ -272,14 +351,26 @@
         if (!st.events.some((e) => e.seq_id === parsed.seq_id)) {
           st.events.push(parsed);
         }
-        if (parsed.event_type === "SLOT_CLAIMED") st.status = "RUNNING";
+        const t = parsed.event_type;
+        const p = parsed.payload || {};
+        if (t === "SLOT_CLAIMED") {
+          st.status = "RUNNING";
+          st.liveNote = `Claimed Slot ${p.slot_id} — starting research...`;
+        } else if (t === "SEARCH_EXECUTED") {
+          st.liveNote = `Searched "${p.query}" (${p.result_count} results)...`;
+        } else if (t === "ARTICLE_INGESTED" || t === "ARTICLE_REUSED_CACHE") {
+          st.liveNote = `Indexed "${p.title}" — analyzing passages...`;
+        } else if (t === "LLM_TURN") {
+          st.liveNote = `Completed Turn ${p.turn_number} (${p.model})...`;
+        } else if (t === "LLM_RATE_LIMITED") {
+          st.liveNote =
+            p.action === "failover"
+              ? `Rate limited (${p.status_code}) — switching to fallback ${p.fallback_model}...`
+              : `Rate limited (${p.status_code}) — waiting ${p.retry_after_sec}s before retry #${p.attempt}...`;
+        }
         renderTurnCard(runId);
 
-        if (
-          parsed.event_type === "RUN_COMPLETED" ||
-          parsed.event_type === "RUN_FAILED" ||
-          parsed.event_type === "NOTIFICATION_UPDATED"
-        ) {
+        if (t === "RUN_COMPLETED" || t === "RUN_FAILED" || t === "NOTIFICATION_UPDATED") {
           fetchRunDetail(runId);
           refreshSystemPanels();
         }
@@ -292,6 +383,8 @@
       "RUN_CREATED",
       "SLOT_CLAIMED",
       "RUN_STARTED",
+      "LLM_TURN",
+      "LLM_RATE_LIMITED",
       "SEARCH_EXECUTED",
       "ARTICLE_INGESTED",
       "ARTICLE_REUSED_CACHE",
@@ -310,19 +403,18 @@
     }
   }
 
-  async function submitQuestion(e) {
-    e.preventDefault();
-    const question = els.questionInput.value.trim();
-    if (!question) return;
+  async function submitQuestionText(question, customRequestId = null) {
+    const trimmed = question.trim();
+    if (!trimmed) return;
 
-    const requestId = els.requestIdInput.value.trim() || genId("req");
+    const requestId = customRequestId || els.requestIdInput.value.trim() || genId("req");
     const callbackUrl = els.callbackUrlInput.value.trim() || null;
     const demoCode = els.demoCodeInput.value.trim();
 
     const headers = { "Content-Type": "application/json" };
     if (demoCode) headers["X-Demo-Access-Code"] = demoCode;
 
-    const body = { request_id: requestId, session_id: activeSessionId, question };
+    const body = { request_id: requestId, session_id: activeSessionId, question: trimmed };
     if (callbackUrl) body.callback_url = callbackUrl;
 
     const resp = await fetch("/v1/runs", {
@@ -333,30 +425,139 @@
     const data = await resp.json();
 
     if (!resp.ok) {
-      alert(`Request rejected (${resp.status}): ${JSON.stringify(data)}`);
+      const msg = data?.error?.message || data?.detail || JSON.stringify(data);
+      showToast(`Request rejected (${resp.status}): ${msg}`, "err");
       return;
+    }
+
+    if (resp.headers.get("Idempotent-Replayed") === "true" || data.replayed) {
+      showToast(`Idempotent replay: reused existing run ${data.run_id}`, "warn");
     }
 
     els.questionInput.value = "";
     resetDraftRequestId();
-    ensureTurnCard(data.run_id, question, data.request_id, data.status);
+    ensureTurnCard(data.run_id, trimmed, data.request_id, data.status);
     attachSSE(data.run_id);
     fetchRunDetail(data.run_id);
     refreshSystemPanels();
   }
 
+  async function submitQuestion(e) {
+    e.preventDefault();
+    await submitQuestionText(els.questionInput.value);
+  }
+
+  async function loadSession(sessionId) {
+    closeAllStreams();
+    turnState.clear();
+    activeSessionId = sessionId;
+    updateSessionBadge();
+    resetDraftRequestId();
+    els.chatFeed.innerHTML = "";
+    els.chatFeed.appendChild(els.emptyState);
+
+    const resp = await fetch(`/v1/runs?session_id=${encodeURIComponent(sessionId)}&limit=50`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const runs = (data.runs || []).slice().reverse(); // oldest first
+    if (!runs.length) {
+      els.emptyState.style.display = "block";
+      return;
+    }
+
+    for (const r of runs) {
+      ensureTurnCard(r.run_id, r.question, r.request_id, r.status, r.created_at);
+      await fetchRunDetail(r.run_id);
+      if (TERMINAL_RUN_STATES.has(r.status)) {
+        const dbgResp = await fetch(`/v1/runs/${encodeURIComponent(r.run_id)}/debug`);
+        if (dbgResp.ok) {
+          const dbg = await dbgResp.json();
+          const st = turnState.get(r.run_id);
+          if (st) {
+            st.events = dbg.events || [];
+            renderTurnCard(r.run_id);
+          }
+        }
+      } else {
+        attachSSE(r.run_id);
+      }
+    }
+    refreshSystemPanels();
+  }
+
+  function renderKbList() {
+    const q = (els.kbFilter?.value || "").trim().toLowerCase();
+    const arts = q
+      ? cachedKbArticles.filter(
+          (a) =>
+            (a.title || "").toLowerCase().includes(q) ||
+            (a.canonical_url || "").toLowerCase().includes(q)
+        )
+      : cachedKbArticles;
+
+    els.kbCount.textContent = String(cachedKbArticles.length);
+    els.kbList.innerHTML = arts.length
+      ? arts
+          .map(
+            (a) =>
+              `<div class="list-item clickable" data-kb-article="${esc(a.article_id)}">
+                 <div>
+                   <span class="pill ${a.is_wikipedia ? "pill-wiki" : "pill-web"}">${a.is_wikipedia ? "Wiki" : "Web"}</span>
+                   <strong>${esc(a.title || a.canonical_url)}</strong>
+                 </div>
+                 <div class="muted mono">${esc(a.status)} · ${a.passage_count} passages · ${a.alias_count} aliases</div>
+               </div>`
+          )
+          .join("")
+      : `<div class="muted" style="font-size:12px;">${q ? "No matching articles." : "Collection is empty."}</div>`;
+  }
+
   async function refreshSystemPanels() {
     try {
-      const [hRes, sRes, kRes, dRes] = await Promise.all([
+      const [hRes, sRes, kRes, dRes, rRes] = await Promise.all([
         fetch("/healthz"),
         fetch("/v1/system/slots"),
         fetch("/v1/kb/articles"),
         fetch("/_webhook-receiver/deliveries"),
+        fetch("/v1/runs?limit=50"),
       ]);
       if (hRes.ok) {
         const h = await hRes.json();
         els.healthPill.textContent = `DB: ${h.database} | Active: ${h.active_slots}/2 | Queued: ${h.queued_runs}`;
         els.healthPill.className = `pill ${h.status === "ok" ? "pill-ok" : "pill-err"}`;
+      }
+      if (rRes.ok) {
+        const rData = await rRes.json();
+        const bySession = new Map();
+        for (const run of rData.runs || []) {
+          const sid = run.session_id || run.run_id;
+          if (!bySession.has(sid)) {
+            bySession.set(sid, {
+              sessionId: sid,
+              latestQuestion: run.question,
+              latestStatus: run.status,
+              count: 1,
+            });
+          } else {
+            bySession.get(sid).count += 1;
+          }
+        }
+        const sessions = Array.from(bySession.values());
+        els.sessionsCount.textContent = String(sessions.length);
+        els.sessionsList.innerHTML = sessions.length
+          ? sessions
+              .map(
+                (s) =>
+                  `<div class="list-item clickable ${s.sessionId === activeSessionId ? "active-session" : ""}" data-session-id="${esc(s.sessionId)}">
+                     <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"><strong>${esc(s.latestQuestion)}</strong></div>
+                     <div class="muted mono">
+                       <span class="pill ${statusPillClass(s.latestStatus)}">${esc(s.latestStatus)}</span>
+                       ${s.count} turn${s.count > 1 ? "s" : ""} · ${esc(s.sessionId.slice(0, 14))}
+                     </div>
+                   </div>`
+              )
+              .join("")
+          : `<div class="muted" style="font-size:12px;">No saved chats yet.</div>`;
       }
       if (sRes.ok) {
         const s = await sRes.json();
@@ -372,22 +573,8 @@
       }
       if (kRes.ok) {
         const k = await kRes.json();
-        const arts = k.articles || [];
-        els.kbCount.textContent = String(arts.length);
-        els.kbList.innerHTML = arts.length
-          ? arts
-              .map(
-                (a) =>
-                  `<div class="list-item clickable" data-kb-article="${esc(a.article_id)}">
-                     <div>
-                       <span class="pill ${a.is_wikipedia ? "pill-wiki" : "pill-web"}">${a.is_wikipedia ? "Wiki" : "Web"}</span>
-                       <strong>${esc(a.title || a.canonical_url)}</strong>
-                     </div>
-                     <div class="muted mono">${esc(a.status)} · ${a.passage_count} passages · ${a.alias_count} aliases</div>
-                   </div>`
-              )
-              .join("")
-          : `<div class="muted" style="font-size:12px;">Collection is empty.</div>`;
+        cachedKbArticles = k.articles || [];
+        renderKbList();
       }
       if (dRes.ok) {
         const d = await dRes.json();
@@ -462,10 +649,55 @@
     );
   }
 
+  function openCitationPreview(runId, handle) {
+    const st = turnState.get(runId);
+    const cites = st?.detail?.answer?.citations || [];
+    const cite = cites.find((c) => c.handle === handle);
+    if (!cite) return;
+    openModal(
+      `Source [${cite.handle}] — ${cite.title}`,
+      `<p>
+         <span class="pill ${cite.is_wikipedia ? "pill-wiki" : "pill-web"}">${cite.is_wikipedia ? "Wikipedia" : "Web"}</span>
+         <a href="${esc(cite.canonical_url)}" target="_blank" rel="noopener">${esc(cite.canonical_url)}</a>
+       </p>
+       <p class="muted">Section: <strong>${esc(cite.section_title)}</strong></p>
+       <div class="list-item"><p style="margin:0;line-height:1.5;">${esc(cite.excerpt || "(no excerpt)")}</p></div>`
+    );
+  }
+
+  async function copyAnswerMarkdown(runId) {
+    const st = turnState.get(runId);
+    const ans = st?.detail?.answer;
+    if (!ans) return;
+    const lines = [
+      `## ${st.question}`,
+      "",
+      ans.summary,
+      "",
+      "### Verified Claims",
+      ...(ans.claims || []).map((c) => `- ${c.text} [${(c.citations || []).join(", ")}]`),
+      "",
+      "### Sources",
+      ...(ans.citations || []).map(
+        (c) => `- [${c.handle}] [${c.title}](${c.canonical_url}) (${c.section_title})`
+      ),
+    ];
+    if ((ans.gaps || []).length) {
+      lines.push("", "### Gaps", ...ans.gaps.map((g) => `- ${g}`));
+    }
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      showToast("Copied Markdown answer to clipboard.", "ok");
+    } catch {
+      showToast("Clipboard copy failed.", "err");
+    }
+  }
+
   // Event bindings
   els.chatForm.addEventListener("submit", submitQuestion);
   els.newChatBtn.addEventListener("click", startNewChat);
   els.refreshSystemBtn.addEventListener("click", refreshSystemPanels);
+  els.kbFilter?.addEventListener("input", renderKbList);
   els.modalClose.addEventListener("click", () => els.modalBackdrop.classList.add("hidden"));
   els.modalBackdrop.addEventListener("click", (e) => {
     if (e.target === els.modalBackdrop) els.modalBackdrop.classList.add("hidden");
@@ -476,6 +708,27 @@
     if (chip) {
       els.questionInput.value = chip.dataset.prompt;
       els.questionInput.focus();
+      return;
+    }
+    const sessEl = e.target.closest("[data-session-id]");
+    if (sessEl) {
+      await loadSession(sessEl.dataset.sessionId);
+      return;
+    }
+    const retryQ = e.target.closest("[data-retry-question]");
+    if (retryQ) {
+      const st = turnState.get(retryQ.dataset.retryQuestion);
+      if (st) await submitQuestionText(st.question, genId("req"));
+      return;
+    }
+    const citeBtn = e.target.closest("[data-cite-run]");
+    if (citeBtn) {
+      openCitationPreview(citeBtn.dataset.citeRun, citeBtn.dataset.citeHandle);
+      return;
+    }
+    const copyBtn = e.target.closest("[data-copy-md]");
+    if (copyBtn) {
+      await copyAnswerMarkdown(copyBtn.dataset.copyMd);
       return;
     }
     const dbg = e.target.closest("[data-debug-run]");
@@ -494,6 +747,7 @@
         method: "POST",
       });
       await fetchRunDetail(retry.dataset.retryRun);
+      showToast("Webhook retry queued.", "info");
       return;
     }
     const modeBtn = e.target.closest("[data-receiver-mode]");
@@ -506,11 +760,29 @@
         body: JSON.stringify({ mode, fail_count }),
       });
       await refreshSystemPanels();
+      showToast(`Webhook receiver set to '${mode}'.`, "info");
     }
+  });
+
+  // Update live elapsed timers every 1s for any active runs.
+  setInterval(() => {
+    for (const [runId, st] of turnState.entries()) {
+      const status = st.detail ? st.detail.status : st.status;
+      if (!TERMINAL_RUN_STATES.has(status)) {
+        renderTurnCard(runId);
+      }
+    }
+  }, 1000);
+
+  // Visibility-aware background polling (10s when visible, paused when hidden).
+  setInterval(() => {
+    if (!document.hidden) refreshSystemPanels();
+  }, 10000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshSystemPanels();
   });
 
   updateSessionBadge();
   resetDraftRequestId();
-  refreshSystemPanels();
-  setInterval(refreshSystemPanels, 4000);
+  loadSession(activeSessionId);
 })();

@@ -85,10 +85,40 @@ _STOPWORDS = frozenset(
     }
 )
 
-# Match numbers, years, decimals, percentages, and comma figures (e.g., 1998, 3.14, 50%, 1,200).
-_FIGURE_RE = re.compile(r"(?<![a-zA-Z0-9])\d+(?:,\d{3})*(?:\.\d+)?%?(?![a-zA-Z0-9])")
+# Match numbers, years, decimals, percentages, currency abbreviations ($120B), ordinals (3rd),
+# and decades (1990s).
+_FIGURE_RE = re.compile(
+    r"(?<![a-zA-Z0-9])\$?\d+(?:,\d{3})*(?:\.\d+)?(?:%|(?i:st|nd|rd|th|s|[kmb]))?(?![a-zA-Z0-9])"
+)
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
+_ABSENCE_CLAIM_RE = re.compile(
+    r"\b(?:no\s+(?:reliable\s+)?source|not\s+(?:available|provided|reported|disclosed|found|"
+    r"mentioned|specified)|does\s+not\s+(?:specify|provide|report|mention)|"
+    r"cannot\s+be\s+verified|no\s+evidence|unavailable)\b",
+    re.IGNORECASE,
+)
+_SMALL_NUM_WORDS: dict[str, str] = {
+    "0": "zero",
+    "1": "one",
+    "2": "two",
+    "3": "three",
+    "4": "four",
+    "5": "five",
+    "6": "six",
+    "7": "seven",
+    "8": "eight",
+    "9": "nine",
+    "10": "ten",
+    "11": "eleven",
+    "12": "twelve",
+}
+_SCALE_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "k": ("k", "thousand"),
+    "m": ("m", "million"),
+    "b": ("b", "billion"),
+    "t": ("t", "trillion"),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,11 +134,15 @@ class ProcessHealthStats:
 
 
 def _normalize_figure(raw: str) -> str:
-    return raw.replace(",", "").strip().lower()
+    return raw.replace(",", "").lstrip("$").strip().lower()
+
+
+def _strip_numeric_core(norm: str) -> str:
+    return re.sub(r"(?:%|st|nd|rd|th|s|[kmb])$", "", norm)
 
 
 def extract_figures(text: str) -> list[str]:
-    """Extract distinct numeric figures, years, and percentages from text."""
+    """Extract distinct numeric figures, years, ordinals, and percentages from text."""
     seen: set[str] = set()
     ordered: list[str] = []
     for match in _FIGURE_RE.findall(text):
@@ -127,15 +161,26 @@ def _content_tokens(text: str) -> set[str]:
 
 def _figure_present_in_text(figure: str, corpus: str) -> bool:
     norm = _normalize_figure(figure)
-    norm_no_pct = norm.rstrip("%")
+    core = _strip_numeric_core(norm)
     corpus_figures = {_normalize_figure(f) for f in _FIGURE_RE.findall(corpus)}
-    corpus_no_pct = {f.rstrip("%") for f in corpus_figures}
+    corpus_cores = {_strip_numeric_core(f) for f in corpus_figures}
+
     if norm in corpus_figures:
         return True
-    if norm.endswith("%") and norm_no_pct in corpus_no_pct:
-        # Handle "50%" vs "50 percent" in source passages.
-        if re.search(rf"\b{re.escape(norm_no_pct)}\s*(?:%|percent|per\s+cent)\b", corpus, re.I):
+    if norm.endswith("%") and core in corpus_cores:
+        if re.search(rf"\b{re.escape(core)}\s*(?:%|percent|per\s+cent)\b", corpus, re.I):
             return True
+    # Handle "$120B" <-> "$120 billion", "3rd" <-> "3", "1990s" <-> "1990".
+    if norm[-1:] in _SCALE_SUFFIXES and core in corpus_cores:
+        words = "|".join(_SCALE_SUFFIXES[norm[-1:]])
+        if re.search(rf"\$?{re.escape(core)}\s*(?:{words})\b", corpus, re.I):
+            return True
+    if re.search(r"(?:st|nd|rd|th|s)$", norm) and core in corpus_cores:
+        return True
+    # Handle small numbers written as words ("3" <-> "three").
+    word = _SMALL_NUM_WORDS.get(norm)
+    if word and re.search(rf"\b{word}\b", corpus, re.I):
+        return True
     return False
 
 
@@ -186,10 +231,16 @@ def assess_research_run(
 
     claim_audits: list[dict[str, Any]] = []
     cited_articles: dict[str, bool] = {}  # article_id -> is_wikipedia
-    weak_claim_count = 0
+    all_cited_passages_text: list[str] = []
+    weak_non_figure_claims = 0
     partial_claim_count = 0
     unsupported_figure_claims = 0
+    misattributed_figure_claims = 0
     single_source_claim_count = 0
+
+    all_registry_passages = [
+        p for h in sorted(registry.valid_handles) if (p := registry.get(h)) is not None
+    ]
 
     for idx, claim in enumerate(claims):
         text = str(claim.get("text") or "").strip()
@@ -198,14 +249,31 @@ def assess_research_run(
         combined_passage_text = "\n".join(
             f"{p.title} {p.section_title} {p.content}" for p in cited_passages
         )
+        if combined_passage_text:
+            all_cited_passages_text.append(combined_passage_text)
 
-        # 1. Numeric / date / year grounding audit.
+        # 1. Numeric / date / year grounding audit (skip false flags on explicit absence claims).
+        is_absence_claim = bool(_ABSENCE_CLAIM_RE.search(text))
         figures_checked = extract_figures(text)
-        unsupported_figures = [
-            fig
-            for fig in figures_checked
-            if not _figure_present_in_text(fig, combined_passage_text)
-        ]
+        unsupported_figures: list[str] = []
+        misattributed_figures: list[dict[str, str]] = []
+        if not is_absence_claim:
+            for fig in figures_checked:
+                if _figure_present_in_text(fig, combined_passage_text):
+                    continue
+                other_hit = next(
+                    (
+                        p.handle
+                        for p in all_registry_passages
+                        if p.handle not in handles
+                        and _figure_present_in_text(fig, f"{p.title} {p.section_title} {p.content}")
+                    ),
+                    None,
+                )
+                if other_hit is not None:
+                    misattributed_figures.append({"figure": fig, "found_in": other_hit})
+                else:
+                    unsupported_figures.append(fig)
 
         # 2. Content-token lexical overlap score.
         claim_tokens = _content_tokens(text)
@@ -222,9 +290,14 @@ def assess_research_run(
             overlap_ratio = 1.0 if cited_passages else 0.0
 
         flags: list[str] = []
+        if is_absence_claim:
+            flags.append("ABSENCE_STATEMENT")
         if unsupported_figures:
             flags.append("UNSUPPORTED_FIGURE")
             unsupported_figure_claims += 1
+        if misattributed_figures:
+            flags.append("MISATTRIBUTED_CITATION")
+            misattributed_figure_claims += 1
 
         distinct_article_ids = {p.article_id for p in cited_passages}
         for p in cited_passages:
@@ -236,8 +309,9 @@ def assess_research_run(
 
         if unsupported_figures or not cited_passages or overlap_ratio < 0.30:
             strength = "weak"
-            weak_claim_count += 1
-        elif overlap_ratio < 0.55:
+            if not unsupported_figures:
+                weak_non_figure_claims += 1
+        elif misattributed_figures or overlap_ratio < 0.55:
             strength = "partial"
             partial_claim_count += 1
         else:
@@ -252,10 +326,24 @@ def assess_research_run(
                 "overlap_ratio": overlap_ratio,
                 "figures_checked": figures_checked,
                 "unsupported_figures": unsupported_figures,
+                "misattributed_figures": misattributed_figures,
                 "distinct_sources": len(distinct_article_ids),
                 "flags": flags,
             }
         )
+
+    # 2b. Audit summary figures against all cited passages so ungrounded numbers cannot slip in.
+    summary_text = str(answer.get("summary") or "").strip()
+    summary_corpus = "\n".join(all_cited_passages_text) or "\n".join(
+        f"{p.title} {p.section_title} {p.content}" for p in all_registry_passages
+    )
+    summary_unsupported_figures: list[str] = []
+    if summary_text and not _ABSENCE_CLAIM_RE.search(summary_text):
+        summary_unsupported_figures = [
+            fig
+            for fig in extract_figures(summary_text)
+            if not _figure_present_in_text(fig, summary_corpus)
+        ]
 
     # 3. Source diversity breakdown.
     total_articles = len(cited_articles)
@@ -265,9 +353,7 @@ def assess_research_run(
 
     # 4. System-detected coverage & process gaps.
     system_gaps: list[str] = []
-    answer_corpus = " ".join(
-        [str(answer.get("summary") or ""), *(c.get("text", "") for c in claims)]
-    )
+    answer_corpus = " ".join([summary_text, *(c.get("text", "") for c in claims)])
     uncovered_terms = _detect_uncovered_question_terms(question, answer_corpus)
     if uncovered_terms and len(uncovered_terms) >= 2:
         terms_preview = ", ".join(uncovered_terms[:6])
@@ -278,6 +364,16 @@ def assess_research_run(
         system_gaps.append(
             f"{unsupported_figure_claims} claim(s) include numeric/date figures not found "
             "verbatim in their cited passages."
+        )
+    if misattributed_figure_claims > 0:
+        system_gaps.append(
+            f"{misattributed_figure_claims} claim(s) cited a passage missing a figure that "
+            "exists in another retrieved passage (misattributed citation handle)."
+        )
+    if summary_unsupported_figures and unsupported_figure_claims == 0:
+        system_gaps.append(
+            "Summary includes numeric/date figure(s) not found in cited passages: "
+            f"{', '.join(summary_unsupported_figures[:5])}."
         )
     if dropped:
         system_gaps.append(
@@ -294,14 +390,17 @@ def assess_research_run(
     if not claims:
         system_gaps.append("No verified claims with valid passage citations were produced.")
 
-    # 5. Deterministic confidence rubric vs. LLM confidence.
+    # 5. Deterministic confidence rubric vs. LLM confidence (no double-penalty on figures).
     if not claims:
         score = 0.0
     else:
         score = 1.0
-        score -= 0.25 * weak_claim_count
+        score -= 0.25 * weak_non_figure_claims
         score -= 0.10 * partial_claim_count
-        score -= 0.25 * unsupported_figure_claims
+        score -= 0.30 * unsupported_figure_claims
+        score -= 0.10 * misattributed_figure_claims
+        if summary_unsupported_figures and unsupported_figure_claims == 0:
+            score -= 0.15
         score -= 0.15 * len(dropped)
         score -= 0.10 * health.fetch_failures
         score -= 0.08 * len(llm_gaps)
@@ -365,6 +464,7 @@ def assess_research_run(
             "llm_gaps": llm_gaps,
             "system_gaps": system_gaps,
             "uncovered_question_terms": uncovered_terms,
+            "summary_unsupported_figures": summary_unsupported_figures,
             "dropped_claims": dropped,
         },
         "process_health": {

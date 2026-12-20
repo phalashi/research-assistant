@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +14,7 @@ from app.core.utils import new_id
 from app.db.events import EventStore
 from app.db.pool import DatabasePool
 from app.engine.budget import AtomicBudgetGuard
-from app.engine.llm import LLMClient
+from app.engine.llm import LLMClient, OpenAICompatLLMClient
 from app.engine.tools import ParallelToolExecutor, schemas_for
 from app.engine.verifier import CitationVerifier
 from app.knowledge.ingestor import ArticleIngestor
@@ -71,7 +72,7 @@ class ResearchOrchestrator:
         *,
         system_content: str,
         body_messages: list[dict[str, Any]],
-        max_chars: int = 16000,
+        max_chars: int = 10000,
     ) -> list[dict[str, Any]]:
         """Keep total prompt size safely below free-tier token caps (e.g. Groq 7k-8k TPM)."""
         msgs = [{"role": "system", "content": system_content}, *body_messages]
@@ -85,9 +86,9 @@ class ResearchOrchestrator:
         for idx, msg in enumerate(msgs[1:], start=1):
             if idx < cutoff and msg.get("role") == "tool":
                 raw = str(msg.get("content") or "")
-                if len(raw) > 500:
+                if len(raw) > 360:
                     compacted.append(
-                        {**msg, "content": raw[:480] + "... [compacted older tool output]"}
+                        {**msg, "content": raw[:340] + "... [compacted older tool output]"}
                     )
                     continue
             compacted.append(msg)
@@ -123,12 +124,14 @@ class ResearchOrchestrator:
         async with self._db.pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT question, answer_json
+                SELECT question, status, answer_json
                 FROM research_runs
                 WHERE session_id = $1
                   AND run_id != $2
-                  AND status IN ('COMPLETED', 'COMPLETED_WITH_GAPS')
-                  AND answer_json IS NOT NULL
+                  AND (
+                    (status IN ('COMPLETED', 'COMPLETED_WITH_GAPS') AND answer_json IS NOT NULL)
+                    OR status = 'FAILED'
+                  )
                 ORDER BY created_at DESC
                 LIMIT $3;
                 """,
@@ -139,6 +142,18 @@ class ResearchOrchestrator:
 
         messages: list[dict[str, Any]] = []
         for row in reversed(rows):
+            if str(row["status"]) == "FAILED":
+                messages.append({"role": "user", "content": str(row["question"])})
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "[Prior research attempt failed before completing. "
+                            "If the user asks to retry, answer the prior question above.]"
+                        ),
+                    }
+                )
+                continue
             raw_ans = row["answer_json"]
             ans = json.loads(raw_ans) if isinstance(raw_ans, str) else (raw_ans or {})
             summary = str(ans.get("summary") or "").strip()
@@ -220,14 +235,47 @@ class ResearchOrchestrator:
         repair_used = False
         turns_used = 0
         previous_pruned: set[str] = set()
+        run_started_mono = time.monotonic()
+        soft_deadline_sec = max(
+            15.0,
+            self._settings.RUN_TIMEOUT_SEC - self._settings.SOFT_DEADLINE_BUFFER_SEC,
+        )
+
+        async def _emit_rate_limit(info: dict[str, Any]) -> None:
+            await self._event_store.append(
+                run_id,
+                "LLM_RATE_LIMITED",
+                {"turn_number": turns_used, **info},
+            )
+
+        async def _call_llm(
+            *,
+            turn_msgs: list[dict[str, Any]],
+            tool_schemas: list[dict[str, Any]],
+            choice: str | dict[str, Any],
+        ) -> Any:
+            if isinstance(self._llm, OpenAICompatLLMClient):
+                return await self._llm.complete(
+                    messages=turn_msgs,
+                    tools=tool_schemas,
+                    tool_choice=choice,
+                    on_rate_limit=_emit_rate_limit,
+                )
+            return await self._llm.complete(
+                messages=turn_msgs,
+                tools=tool_schemas,
+                tool_choice=choice,
+            )
 
         try:
             for turn in range(1, max_turns + 1):
                 turns_used = turn
                 snap = await budget_guard.get_snapshot()
                 collection_count, kb_titles = await self._get_ready_articles_info()
+                elapsed_sec = time.monotonic() - run_started_mono
+                deadline_wrapup = bool(elapsed_sec >= soft_deadline_sec and registry.valid_handles)
 
-                if turn == max_turns:
+                if turn == max_turns or deadline_wrapup:
                     available_names = ["submit_final_answer"]
                     tool_choice: str | dict[str, Any] = {
                         "type": "function",
@@ -279,24 +327,30 @@ class ResearchOrchestrator:
                     if kb_titles
                     else str(collection_count)
                 )
+                deadline_note = (
+                    " | DEADLINE APPROACHING: Call submit_final_answer now with existing handles."
+                    if deadline_wrapup
+                    else ""
+                )
                 turn_state_note = (
                     f"\n\n[Runtime State — Turn {turn}/{max_turns} | "
                     f"KB ready articles: {kb_label} | "
                     f"Searches remaining: {snap.searches_remaining}/{snap.searches_max} | "
                     f"Fetches remaining: {snap.fetches_remaining}/{snap.fetches_max} | "
                     f"Fetch failures: {snap.fetch_failures}/{snap.fetch_failures_max} | "
-                    f"Issued handles: {', '.join(sorted(registry.valid_handles)) or 'none'}]"
+                    f"Issued handles: {', '.join(sorted(registry.valid_handles)) or 'none'}"
+                    f"{deadline_note}]"
                 )
                 turn_messages = self._compact_turn_messages(
                     system_content=self._prompt_text + turn_state_note,
                     body_messages=messages[1:],
-                    max_chars=16000,
+                    max_chars=10000,
                 )
 
-                response = await self._llm.complete(
-                    messages=turn_messages,
-                    tools=schemas_for(available_names),
-                    tool_choice=tool_choice,
+                response = await _call_llm(
+                    turn_msgs=turn_messages,
+                    tool_schemas=schemas_for(available_names),
+                    choice=tool_choice,
                 )
 
                 await self._event_store.append(
@@ -378,12 +432,12 @@ class ResearchOrchestrator:
                             ),
                         }
                     )
-                    # If we were already on the final turn, perform the 1 repair call now.
-                    if turn == max_turns:
-                        repair_resp = await self._llm.complete(
-                            messages=turn_messages + messages[-2:],
-                            tools=schemas_for(["submit_final_answer"]),
-                            tool_choice={
+                    # If we were already on the final turn or deadline wrap-up, perform 1 repair.
+                    if turn == max_turns or deadline_wrapup:
+                        repair_resp = await _call_llm(
+                            turn_msgs=turn_messages + messages[-2:],
+                            tool_schemas=schemas_for(["submit_final_answer"]),
+                            choice={
                                 "type": "function",
                                 "function": {"name": "submit_final_answer"},
                             },
