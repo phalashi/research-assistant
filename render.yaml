@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: research-assistant
+    runtime: docker
+    plan: free
+    numInstances: 1
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        sync: false # Paste a permanent free Neon (neon.tech) or Supabase PostgreSQL URL
+      - key: RESET_DB_ON_STARTUP
+        value: "false"
+      - key: LLM_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: LLM_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: qwen/qwen3.8-27b
+      - key: LLM_FALLBACK_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: LLM_FALLBACK_API_KEY
+        sync: false
+      - key: LLM_FALLBACK_MODEL
+        value: openai/gpt-oss-20b
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: WEBHOOK_HMAC_SECRET
+        generateValue: true
+      - key: DEMO_ACCESS_CODE
+        sync: false # Set a shared passphrase to protect your free API quotas

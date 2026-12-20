@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
 
 from app.api.schemas import (
     ExecutionSlotItem,
@@ -50,6 +52,68 @@ async def list_kb_articles(request: Request) -> KBArticleListResponse:
             for row in rows
         ]
     )
+
+
+@router.get("/v1/kb/articles/{article_id}")
+async def get_kb_article_detail(request: Request, article_id: str) -> dict[str, Any]:
+    db: DatabasePool = request.app.state.db
+    async with db.pool.acquire() as conn:
+        art = await conn.fetchrow(
+            """
+            SELECT article_id, canonical_url, domain, is_wikipedia, title, status,
+                   word_count, error_message, fetched_at, updated_at
+            FROM articles
+            WHERE article_id = $1;
+            """,
+            article_id,
+        )
+        if art is None:
+            raise HTTPException(status_code=404, detail=f"Article '{article_id}' not found.")
+        aliases = await conn.fetch(
+            "SELECT alias_url, alias_type, created_at FROM url_aliases WHERE article_id = $1;",
+            article_id,
+        )
+        passages = await conn.fetch(
+            """
+            SELECT passage_id, chunk_index, section_title, content
+            FROM passages
+            WHERE article_id = $1
+            ORDER BY chunk_index ASC
+            LIMIT 50;
+            """,
+            article_id,
+        )
+    return {
+        "article": {
+            "article_id": str(art["article_id"]),
+            "canonical_url": str(art["canonical_url"]),
+            "domain": str(art["domain"]),
+            "is_wikipedia": bool(art["is_wikipedia"]),
+            "title": str(art["title"]) if art["title"] else None,
+            "status": str(art["status"]),
+            "word_count": int(art["word_count"]),
+            "error_message": str(art["error_message"]) if art["error_message"] else None,
+            "fetched_at": format_ts(art["fetched_at"]),
+            "updated_at": format_ts(art["updated_at"]) or "",
+        },
+        "aliases": [
+            {
+                "alias_url": str(a["alias_url"]),
+                "alias_type": str(a["alias_type"]),
+                "created_at": format_ts(a["created_at"]) or "",
+            }
+            for a in aliases
+        ],
+        "passages": [
+            {
+                "passage_id": str(p["passage_id"]),
+                "chunk_index": int(p["chunk_index"]),
+                "section_title": str(p["section_title"]),
+                "content": str(p["content"]),
+            }
+            for p in passages
+        ],
+    }
 
 
 @router.get("/v1/system/slots", response_model=SlotListResponse)

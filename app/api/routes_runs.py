@@ -494,6 +494,40 @@ async def stream_run_events(
     )
 
 
+@router.get("/{run_id}/debug")
+async def get_run_debug(request: Request, run_id: str) -> dict[str, Any]:
+    """Return full chronological run_events timeline (LLM turns + guard decisions) for debugging."""
+    db: DatabasePool = request.app.state.db
+    event_store: EventStore = request.app.state.event_store
+
+    async with db.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT run_id, request_id, session_id, question, status, llm_model,
+                   searches_used, fetches_used, fetch_failures, turns_used
+            FROM research_runs
+            WHERE run_id = $1;
+            """,
+            run_id,
+        )
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+
+    events = await event_store.list_since(run_id, after_seq_id=0)
+    return {
+        "run": dict(row),
+        "events": [
+            {
+                "seq_id": e.seq_id,
+                "event_type": e.event_type,
+                "payload": e.payload,
+                "created_at": e.created_at,
+            }
+            for e in events
+        ],
+    }
+
+
 @router.post("/{run_id}/notifications/retry", response_model=NotificationSummary)
 async def retry_notification(request: Request, run_id: str) -> NotificationSummary:
     db: DatabasePool = request.app.state.db

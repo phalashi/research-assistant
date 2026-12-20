@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import hmac
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.routes_runs import router as runs_router
 from app.api.routes_system import router as system_router
@@ -110,10 +114,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     @app.middleware("http")
-    async def attach_request_trace_id(
+    async def attach_request_trace_id_and_demo_gate(
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
+        # Optional access gate for public hosted demos (protects LLM & Tavily quotas).
+        demo_code = (cfg.DEMO_ACCESS_CODE or "").strip()
+        if demo_code and request.method == "POST" and request.url.path == "/v1/runs":
+            supplied = (request.headers.get("x-demo-access-code") or "").strip()
+            if not hmac.compare_digest(supplied, demo_code):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Valid X-Demo-Access-Code header required."},
+                )
         response = await call_next(request)
         response.headers["X-Request-Id"] = new_id("http")
         return response
@@ -121,6 +134,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(runs_router)
     app.include_router(system_router)
     app.include_router(webhook_receiver_router)
+
+    ui_dir = Path(__file__).resolve().parent / "ui"
+    if ui_dir.is_dir():
+        app.mount("/static", StaticFiles(directory=str(ui_dir)), name="static")
+
+        @app.get("/", include_in_schema=False)
+        async def serve_dashboard() -> FileResponse:
+            return FileResponse(ui_dir / "index.html")
+
     return app
 
 

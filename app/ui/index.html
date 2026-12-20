@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Research Assistant — Evidence-Grounded Chat</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <h1>Research Assistant</h1>
+      <span id="health-pill" class="pill pill-muted">Connecting...</span>
+    </div>
+    <div class="topbar-actions">
+      <span id="session-badge" class="mono muted"></span>
+      <button id="new-chat-btn" class="btn btn-primary" title="Start a fresh conversation thread (keeps shared KB)">
+        + New Chat
+      </button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Left / Main: Continuous Chat Pane -->
+    <section class="chat-column">
+      <div id="chat-feed" class="chat-feed">
+        <div class="empty-state" id="empty-state">
+          <h2>Ask a research question</h2>
+          <p>
+            Starts with an empty shared PostgreSQL knowledge base. Follow-up questions in the same
+            chat automatically resolve context and reuse persisted articles. Click <strong>+ New Chat</strong>
+            anytime to start a fresh thread.
+          </p>
+          <div class="sample-prompts">
+            <button class="chip" data-prompt="tell me about oracle">tell me about oracle</button>
+            <button class="chip" data-prompt="what were the last 3 ceos there?">what were the last 3 ceos there?</button>
+            <button class="chip" data-prompt="tell me about them">tell me about them</button>
+          </div>
+        </div>
+      </div>
+
+      <form id="chat-form" class="composer">
+        <div class="composer-main">
+          <input
+            id="question-input"
+            type="text"
+            placeholder="Ask a research question or follow-up..."
+            autocomplete="off"
+            required
+          />
+          <button type="submit" class="btn btn-primary" id="send-btn">Send</button>
+        </div>
+        <details class="composer-advanced">
+          <summary>Advanced (Idempotency Key / Callback URL / Access Code)</summary>
+          <div class="advanced-grid">
+            <label>
+              request_id (client idempotency key)
+              <input id="request-id-input" type="text" class="mono" />
+            </label>
+            <label>
+              callback_url (optional)
+              <input id="callback-url-input" type="text" placeholder="Default: built-in /_webhook-receiver" />
+            </label>
+            <label>
+              Demo Access Code (optional)
+              <input id="demo-code-input" type="password" placeholder="Only if DEMO_ACCESS_CODE is set" />
+            </label>
+          </div>
+        </details>
+      </form>
+    </section>
+
+    <!-- Right: System Monitor Sidebar -->
+    <aside class="sidebar">
+      <section class="panel">
+        <div class="panel-header">
+          <h3>Execution Slots (Max 2)</h3>
+          <button class="btn-link" id="refresh-system-btn">Refresh</button>
+        </div>
+        <div id="slots-list" class="stack"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h3>Shared Knowledge Base</h3>
+          <span id="kb-count" class="pill pill-muted">0</span>
+        </div>
+        <div id="kb-list" class="stack scrollable"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h3>Webhook Receiver</h3>
+          <span id="receiver-mode" class="pill pill-ok">healthy</span>
+        </div>
+        <div class="btn-group">
+          <button class="btn btn-sm" data-receiver-mode="healthy">Healthy</button>
+          <button class="btn btn-sm" data-receiver-mode="fail_next_n">Fail Next 2</button>
+          <button class="btn btn-sm btn-danger" data-receiver-mode="always_fail">Always Fail</button>
+        </div>
+        <div id="deliveries-list" class="stack scrollable small-list"></div>
+      </section>
+    </aside>
+  </main>
+
+  <!-- Modal for Debug Inspector & KB Article Viewer -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="modal-title">Inspector</h3>
+        <button id="modal-close" class="btn btn-sm">Close</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
