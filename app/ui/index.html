@@ -10,13 +10,18 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-dot"></span>
-      <h1>Research Assistant</h1>
+      <div class="brand-mark">R</div>
+      <div>
+        <h1>Research Assistant</h1>
+      </div>
       <span id="health-pill" class="pill pill-muted">Connecting...</span>
     </div>
     <div class="topbar-actions">
-      <span id="session-badge" class="mono muted"></span>
-      <button id="new-chat-btn" class="btn btn-primary" title="Start a fresh conversation thread (keeps shared KB)">
+      <span id="session-badge" class="mono muted session-tag" title="Active conversation session ID"></span>
+      <button id="about-btn" class="btn btn-ghost" title="How it works & architecture overview">
+        About
+      </button>
+      <button id="new-chat-btn" class="btn btn-primary" title="Start a fresh chat (clears conversation context, keeps shared Knowledge Base)">
         + New Chat
       </button>
     </div>
@@ -27,44 +32,53 @@
     <section class="chat-column">
       <div id="chat-feed" class="chat-feed">
         <div class="empty-state" id="empty-state">
+          <div class="empty-badge">Evidence-Grounded Research</div>
           <h2>Ask a research question</h2>
           <p>
-            Starts with an empty shared PostgreSQL knowledge base. Follow-up questions in the same
-            chat automatically resolve context and reuse persisted articles. Click <strong>+ New Chat</strong>
-            anytime to start a fresh thread.
+            Searches Wikipedia &amp; the web, verifies every claim against retrieved passages,
+            and remembers context across follow-up questions.
           </p>
-          <div class="sample-prompts">
-            <button class="chip" data-prompt="tell me about oracle">tell me about oracle</button>
-            <button class="chip" data-prompt="what were the last 3 ceos there?">what were the last 3 ceos there?</button>
-            <button class="chip" data-prompt="tell me about them">tell me about them</button>
+          <div class="starter-grid">
+            <button class="starter-card" data-prompt="Tell me about Oracle">
+              <span class="starter-label">Company overview</span>
+              <span class="starter-text">Tell me about Oracle</span>
+            </button>
+            <button class="starter-card" data-prompt="How does quantum computing work?">
+              <span class="starter-label">Science &amp; tech</span>
+              <span class="starter-text">How does quantum computing work?</span>
+            </button>
+            <button class="starter-card" data-prompt="What is Birla AI?">
+              <span class="starter-label">Recent web topic</span>
+              <span class="starter-text">What is Birla AI?</span>
+            </button>
           </div>
         </div>
       </div>
 
       <form id="chat-form" class="composer">
-        <div class="composer-main">
+        <div class="composer-shell">
           <input
             id="question-input"
             type="text"
-            placeholder="Ask a research question or follow-up..."
+            placeholder='Suggestion: "Tell me about Oracle"'
             autocomplete="off"
             required
           />
-          <button type="submit" class="btn btn-primary" id="send-btn">Send</button>
+          <button type="submit" class="btn btn-primary composer-send" id="send-btn">Send</button>
         </div>
         <details class="composer-advanced">
-          <summary>Advanced (Idempotency Key / Callback URL / Access Code)</summary>
+          <summary>Developer options</summary>
           <div class="advanced-grid">
             <label>
-              request_id (client idempotency key)
+              request_id (idempotency key)
               <input id="request-id-input" type="text" class="mono" />
             </label>
             <label>
-              callback_url (optional)
+              callback_url (optional webhook)
               <input id="callback-url-input" type="text" placeholder="Default: built-in /_webhook-receiver" />
             </label>
             <label>
-              Demo Access Code (optional)
+              Access code (optional)
               <input id="demo-code-input" type="password" placeholder="Only if DEMO_ACCESS_CODE is set" />
             </label>
           </div>
@@ -72,7 +86,7 @@
       </form>
     </section>
 
-    <!-- Right: System Monitor Sidebar -->
+    <!-- Right: Sidebar -->
     <aside class="sidebar">
       <section class="panel">
         <div class="panel-header">
@@ -84,7 +98,16 @@
 
       <section class="panel">
         <div class="panel-header">
-          <h3>Execution Slots (Max 2)</h3>
+          <h3>Knowledge Base</h3>
+          <span id="kb-count" class="pill pill-muted">0</span>
+        </div>
+        <input id="kb-filter" type="text" class="filter-input" placeholder="Filter saved articles..." autocomplete="off" />
+        <div id="kb-list" class="stack scrollable"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h3>Execution Slots</h3>
           <button class="btn-link" id="refresh-system-btn">Refresh</button>
         </div>
         <div id="slots-list" class="stack"></div>
@@ -92,29 +115,24 @@
 
       <section class="panel">
         <div class="panel-header">
-          <h3>Shared Knowledge Base</h3>
-          <span id="kb-count" class="pill pill-muted">0</span>
-        </div>
-        <input id="kb-filter" type="text" class="filter-input" placeholder="Filter articles..." autocomplete="off" />
-        <div id="kb-list" class="stack scrollable"></div>
-      </section>
-
-      <section class="panel">
-        <div class="panel-header">
           <h3>Webhook Receiver</h3>
           <span id="receiver-mode" class="pill pill-ok">healthy</span>
         </div>
-        <div class="btn-group">
-          <button class="btn btn-sm" data-receiver-mode="healthy">Healthy</button>
-          <button class="btn btn-sm" data-receiver-mode="fail_next_n">Fail Next 2</button>
-          <button class="btn btn-sm btn-danger" data-receiver-mode="always_fail">Always Fail</button>
-        </div>
         <div id="deliveries-list" class="stack scrollable small-list"></div>
+        <details class="sim-drawer">
+          <summary>Simulate delivery failures</summary>
+          <p class="sim-hint">Test outbox retries &amp; fault isolation without losing run answers.</p>
+          <div class="btn-group">
+            <button class="btn btn-sm" data-receiver-mode="healthy" title="Return HTTP 200 immediately">Healthy</button>
+            <button class="btn btn-sm" data-receiver-mode="fail_next_n" title="Return HTTP 500 twice, then 200 on retry #3">Fail Next 2</button>
+            <button class="btn btn-sm btn-danger" data-receiver-mode="always_fail" title="Fail all 5 attempts to test manual Retry">Always Fail</button>
+          </div>
+        </details>
       </section>
     </aside>
   </main>
 
-  <!-- Modal for Debug Inspector & KB Article Viewer -->
+  <!-- Modal for About, Debug Inspector, Citation Preview & KB Article Viewer -->
   <div id="modal-backdrop" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-header">

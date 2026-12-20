@@ -14,6 +14,7 @@
   const els = {
     healthPill: document.getElementById("health-pill"),
     sessionBadge: document.getElementById("session-badge"),
+    aboutBtn: document.getElementById("about-btn"),
     newChatBtn: document.getElementById("new-chat-btn"),
     chatFeed: document.getElementById("chat-feed"),
     emptyState: document.getElementById("empty-state"),
@@ -85,12 +86,20 @@
     openStreams.clear();
   }
 
+  function updateComposerPlaceholder() {
+    els.questionInput.placeholder =
+      turnState.size > 0
+        ? 'Ask a follow-up — e.g., "What were the last 3 CEOs there?"'
+        : 'Suggestion: "Tell me about Oracle"';
+  }
+
   function startNewChat() {
     closeAllStreams();
     turnState.clear();
     activeSessionId = genId("sess");
     updateSessionBadge();
     resetDraftRequestId();
+    updateComposerPlaceholder();
     els.chatFeed.innerHTML = "";
     els.chatFeed.appendChild(els.emptyState);
     els.emptyState.style.display = "block";
@@ -120,6 +129,7 @@
       });
     }
     renderTurnCard(runId);
+    updateComposerPlaceholder();
     els.chatFeed.scrollTop = els.chatFeed.scrollHeight;
   }
 
@@ -253,14 +263,22 @@
           ? `<h4>System-Detected Gaps</h4><ul>${a.coverage.system_gaps.map((g) => `<li>${esc(g)}</li>`).join("")}</ul>`
           : "";
 
+        const scorePct = Math.round((conf.score || 0) * 100);
+        const barCls =
+          conf.system_computed === "high"
+            ? "score-high"
+            : conf.system_computed === "medium"
+            ? "score-med"
+            : "score-low";
         assessHtml = `
           <div class="subcard">
-            <h4>System Assessment (Our Audit)</h4>
+            <h4>System Assessment (Independent Audit)</h4>
             <p>
               LLM: <span class="pill pill-muted">${esc(conf.llm_reported)}</span>
               &nbsp;vs&nbsp;
-              System: <span class="pill ${statusPillClass(conf.system_computed === "high" ? "COMPLETED" : conf.system_computed === "medium" ? "QUEUED" : "FAILED")}">${esc(conf.system_computed)} (${conf.score})</span>
+              System: <span class="pill ${statusPillClass(conf.system_computed === "high" ? "COMPLETED" : conf.system_computed === "medium" ? "QUEUED" : "FAILED")}">${esc(conf.system_computed)} (${scorePct}%)</span>
             </p>
+            <div class="score-bar-track"><div class="score-bar-fill ${barCls}" style="width:${scorePct}%"></div></div>
             ${warnHtml}
             <ul>${auditsHtml}</ul>
             ${sysGapsHtml}
@@ -693,8 +711,34 @@
     }
   }
 
+  function openAboutModal() {
+    openModal(
+      "About Research Assistant",
+      `<h4>How It Works</h4>
+       <p>
+         This assistant starts with an <strong>empty shared PostgreSQL 16 + pgvector knowledge base</strong>.
+         When you ask a question, it searches English Wikipedia first (falling back to open-web sources for gaps),
+         fetches &amp; chunks articles, indexes passages with both <code>tsvector</code> full-text search and
+         <code>pgvector</code> HNSW cosine embeddings (Reciprocal Rank Fusion), and answers strictly using
+         verified, database-hydrated <code>[P#]</code> citations.
+       </p>
+       <h4>Same Chat vs. + New Chat</h4>
+       <ul>
+         <li><strong>Messaging in the same chat</strong> shares a <code>session_id</code>, loading recent conversation turns so follow-ups like <em>"their exact names"</em> or <em>"tell me about them"</em> resolve automatically.</li>
+         <li><strong>+ New Chat</strong> starts a clean <code>session_id</code> with zero prior chat history, while <strong>preserving the shared Knowledge Base</strong> so previously ingested articles are still reused for free (<code>Cache Hit</code>).</li>
+       </ul>
+       <h4>Engineering Guardrails</h4>
+       <ul>
+         <li><strong>Independent Research Assessment</strong>: A zero-LLM deterministic auditor checks numeric/date grounding in both claims and summaries, lexical overlap, source diversity, and LLM overconfidence.</li>
+         <li><strong>Bounded Concurrency &amp; Budgets</strong>: Max 2 active runs globally (PostgreSQL <code>FOR UPDATE SKIP LOCKED</code>), max 3 searches &amp; 3 external fetches per run, and SSRF protection including redirect hops.</li>
+         <li><strong>Reliable Webhook Outbox</strong>: HMAC-SHA256 signed notifications with exponential retries (<code>2s / 4s / 8s / 12s</code>) decoupled from run completion — delivery failures never hide your answer.</li>
+       </ul>`
+    );
+  }
+
   // Event bindings
   els.chatForm.addEventListener("submit", submitQuestion);
+  els.aboutBtn?.addEventListener("click", openAboutModal);
   els.newChatBtn.addEventListener("click", startNewChat);
   els.refreshSystemBtn.addEventListener("click", refreshSystemPanels);
   els.kbFilter?.addEventListener("input", renderKbList);
@@ -784,5 +828,6 @@
 
   updateSessionBadge();
   resetDraftRequestId();
+  updateComposerPlaceholder();
   loadSession(activeSessionId);
 })();
