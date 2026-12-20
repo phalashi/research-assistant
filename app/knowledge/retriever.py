@@ -4,6 +4,11 @@ import re
 from dataclasses import dataclass
 
 from app.db.pool import DatabasePool
+from app.knowledge.embeddings import (
+    EmbeddingProvider,
+    LocalHashedEmbeddingProvider,
+    format_pgvector,
+)
 
 _CLOSING_TAG_RE = re.compile(r"</\s*untrusted_content\s*>", re.IGNORECASE)
 
@@ -101,10 +106,18 @@ class RunPassageRegistry:
 
 
 class PassageRetriever:
-    """Native PostgreSQL tsvector + ts_rank_cd passage retriever."""
+    """Hybrid PostgreSQL tsvector FTS + pgvector HNSW cosine retriever (Reciprocal Rank Fusion)."""
 
-    def __init__(self, db: DatabasePool) -> None:
+    def __init__(
+        self,
+        db: DatabasePool,
+        *,
+        embedding_provider: EmbeddingProvider | None = None,
+        min_vector_similarity: float = 0.10,
+    ) -> None:
         self._db = db
+        self._embedder: EmbeddingProvider = embedding_provider or LocalHashedEmbeddingProvider()
+        self._min_vector_similarity = min_vector_similarity
 
     async def get_lead_passage(
         self,
@@ -151,47 +164,87 @@ class PassageRetriever:
         if not cleaned:
             return []
         limit = max(1, min(top_k, 10))
+        candidate_limit = max(limit * 3, 15)
+        query_vec = format_pgvector(await self._embedder.embed_query(cleaned))
+        tokens = [t for t in re.findall(r"[a-zA-Z0-9]+", cleaned) if len(t) >= 2]
+        or_query = " OR ".join(tokens[:12]) if tokens else cleaned
 
         async with self._db.pool.acquire() as conn:
-            # Primary: websearch_to_tsquery (handles phrases, stemming, AND semantics).
+            # Hybrid Reciprocal Rank Fusion (RRF, k=60) combining:
+            # 1) PostgreSQL native tsvector FTS (AND query, falling back to OR tokens)
+            # 2) pgvector HNSW cosine similarity (filtered by min_vector_similarity)
             rows = await conn.fetch(
                 """
+                WITH fts_strict AS (
+                    SELECT
+                        p.passage_id,
+                        ROW_NUMBER() OVER (
+                            ORDER BY ts_rank_cd(p.tsv, websearch_to_tsquery('english', $1)) DESC,
+                                     p.chunk_index ASC
+                        ) AS rn
+                    FROM passages p
+                    JOIN articles a ON a.article_id = p.article_id
+                    WHERE a.status = 'READY'
+                      AND p.tsv @@ websearch_to_tsquery('english', $1)
+                    LIMIT $4
+                ),
+                fts_fallback AS (
+                    SELECT
+                        p.passage_id,
+                        ROW_NUMBER() OVER (
+                            ORDER BY ts_rank_cd(p.tsv, websearch_to_tsquery('english', $2)) DESC,
+                                     p.chunk_index ASC
+                        ) AS rn
+                    FROM passages p
+                    JOIN articles a ON a.article_id = p.article_id
+                    WHERE NOT EXISTS (SELECT 1 FROM fts_strict)
+                      AND a.status = 'READY'
+                      AND p.tsv @@ websearch_to_tsquery('english', $2)
+                    LIMIT $4
+                ),
+                fts_ranked AS (
+                    SELECT passage_id, rn FROM fts_strict
+                    UNION ALL
+                    SELECT passage_id, rn FROM fts_fallback
+                ),
+                vec_ranked AS (
+                    SELECT
+                        p.passage_id,
+                        ROW_NUMBER() OVER (
+                            ORDER BY (p.embedding <=> $3::vector) ASC, p.chunk_index ASC
+                        ) AS rn
+                    FROM passages p
+                    JOIN articles a ON a.article_id = p.article_id
+                    WHERE a.status = 'READY'
+                      AND p.embedding IS NOT NULL
+                      AND (1.0 - (p.embedding <=> $3::vector)) >= $5
+                    LIMIT $4
+                ),
+                fused AS (
+                    SELECT
+                        COALESCE(f.passage_id, v.passage_id) AS passage_id,
+                        COALESCE(1.0 / (60.0 + f.rn), 0.0)
+                        + COALESCE(1.0 / (60.0 + v.rn), 0.0) AS rrf_score
+                    FROM fts_ranked f
+                    FULL OUTER JOIN vec_ranked v ON f.passage_id = v.passage_id
+                )
                 SELECT
                     p.passage_id, p.article_id, p.section_title, p.content,
                     a.canonical_url, a.title, a.is_wikipedia,
-                    ts_rank_cd(p.tsv, websearch_to_tsquery('english', $1)) AS score
-                FROM passages p
+                    fused.rrf_score AS score
+                FROM fused
+                JOIN passages p ON p.passage_id = fused.passage_id
                 JOIN articles a ON a.article_id = p.article_id
-                WHERE a.status = 'READY'
-                  AND p.tsv @@ websearch_to_tsquery('english', $1)
-                ORDER BY score DESC, p.chunk_index ASC
-                LIMIT $2;
+                ORDER BY fused.rrf_score DESC, p.chunk_index ASC
+                LIMIT $6;
                 """,
                 cleaned,
+                or_query,
+                query_vec,
+                candidate_limit,
+                self._min_vector_similarity,
                 limit,
             )
-
-            # Fallback: OR-joined keywords when strict websearch AND finds zero hits.
-            if not rows:
-                tokens = [t for t in re.findall(r"[a-zA-Z0-9]+", cleaned) if len(t) >= 2]
-                if tokens:
-                    or_query = " OR ".join(tokens[:12])
-                    rows = await conn.fetch(
-                        """
-                        SELECT
-                            p.passage_id, p.article_id, p.section_title, p.content,
-                            a.canonical_url, a.title, a.is_wikipedia,
-                            ts_rank_cd(p.tsv, websearch_to_tsquery('english', $1)) AS score
-                        FROM passages p
-                        JOIN articles a ON a.article_id = p.article_id
-                        WHERE a.status = 'READY'
-                          AND p.tsv @@ websearch_to_tsquery('english', $1)
-                        ORDER BY score DESC, p.chunk_index ASC
-                        LIMIT $2;
-                        """,
-                        or_query,
-                        limit,
-                    )
 
         return [
             registry.register(

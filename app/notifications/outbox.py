@@ -88,6 +88,7 @@ class WebhookOutboxWorker:
             self._task = None
 
     async def _claim_due_notification(self) -> dict[str, Any] | None:
+        delivering_timeout = float(self._settings.OUTBOX_DELIVERING_TIMEOUT_SEC)
         async with self._db.pool.acquire() as conn:
             async with conn.transaction():
                 row = await conn.fetchrow(
@@ -95,12 +96,18 @@ class WebhookOutboxWorker:
                     SELECT notification_id, run_id, idempotency_key, target_url,
                            payload_json, signature_header, attempt_count, max_attempts
                     FROM notification_outbox
-                    WHERE status IN ('PENDING', 'RETRYING')
-                      AND next_attempt_at <= NOW()
+                    WHERE (
+                        status IN ('PENDING', 'RETRYING')
+                        AND next_attempt_at <= NOW()
+                    ) OR (
+                        status = 'DELIVERING'
+                        AND updated_at <= NOW() - make_interval(secs => $1)
+                    )
                     ORDER BY next_attempt_at ASC
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1;
-                    """
+                    """,
+                    delivering_timeout,
                 )
                 if row is None:
                     return None

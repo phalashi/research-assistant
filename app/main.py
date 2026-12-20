@@ -21,6 +21,7 @@ from app.db.pool import DatabasePool
 from app.engine.llm import OpenAICompatLLMClient
 from app.engine.orchestrator import ResearchOrchestrator
 from app.engine.scheduler import ExecutionSlotScheduler
+from app.knowledge.embeddings import build_embedding_provider
 from app.knowledge.ingestor import ArticleIngestor
 from app.knowledge.retriever import PassageRetriever
 from app.mcp_client import MCPWebClient
@@ -71,8 +72,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 event_store=event_store,
             )
             llm_client = OpenAICompatLLMClient.from_settings(cfg)
-            ingestor = ArticleIngestor(db, event_store, mcp_client)
-            retriever = PassageRetriever(db)
+            embedder = build_embedding_provider(cfg)
+            ingestor = ArticleIngestor(db, event_store, mcp_client, embedding_provider=embedder)
+            retriever = PassageRetriever(db, embedding_provider=embedder)
             orchestrator = ResearchOrchestrator(
                 settings=cfg,
                 db=db,

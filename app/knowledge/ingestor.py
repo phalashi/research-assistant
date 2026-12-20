@@ -14,6 +14,11 @@ from app.core.security import SSRFValidationError, validate_outbound_url
 from app.core.utils import new_id, utc_now
 from app.db.events import EventStore
 from app.db.pool import DatabasePool
+from app.knowledge.embeddings import (
+    EmbeddingProvider,
+    LocalHashedEmbeddingProvider,
+    format_pgvector,
+)
 from app.mcp_client import WebToolClient
 
 BLOCKED_WIKIPEDIA_NAMESPACES = (
@@ -235,6 +240,7 @@ class ArticleIngestor:
         lease_seconds: float = 60.0,
         retry_cooldown_seconds: float = 60.0,
         resolve_host: Callable[[str], list[str]] | None = None,
+        embedding_provider: EmbeddingProvider | None = None,
     ) -> None:
         self._db = db
         self._event_store = event_store
@@ -242,6 +248,7 @@ class ArticleIngestor:
         self._lease_seconds = lease_seconds
         self._retry_cooldown_seconds = retry_cooldown_seconds
         self._resolve_host = resolve_host
+        self._embedder: EmbeddingProvider = embedding_provider or LocalHashedEmbeddingProvider()
         self._inflight: dict[str, asyncio.Event] = {}
         self._inflight_lock = asyncio.Lock()
 
@@ -605,6 +612,9 @@ class ArticleIngestor:
             title = str(fetched.get("title") or final_canon.url).strip()
             sections = fetched.get("sections") or []
             chunks = chunk_article(sections=sections, fallback_text=text)
+            chunk_vectors = await self._embedder.embed_texts(
+                [f"{title} {c.section_title} {c.content}" for c in chunks]
+            )
             content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
             word_count = len(text.split())
             headings = [str(s.get("heading") or "Overview") for s in sections]
@@ -682,19 +692,21 @@ class ArticleIngestor:
                             "DELETE FROM passages WHERE article_id = $1;",
                             claimed_article_id,
                         )
-                        for chunk in chunks:
+                        for chunk, vec in zip(chunks, chunk_vectors, strict=True):
                             await conn.execute(
                                 """
                                 INSERT INTO passages (
-                                    passage_id, article_id, chunk_index, section_title, content
+                                    passage_id, article_id, chunk_index, section_title,
+                                    content, embedding
                                 )
-                                VALUES ($1, $2, $3, $4, $5);
+                                VALUES ($1, $2, $3, $4, $5, $6::vector);
                                 """,
                                 new_id("pas"),
                                 claimed_article_id,
                                 chunk.chunk_index,
                                 chunk.section_title,
                                 chunk.content,
+                                format_pgvector(vec),
                             )
 
             await self._record_run_article(

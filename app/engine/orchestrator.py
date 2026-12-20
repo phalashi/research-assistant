@@ -353,24 +353,22 @@ class ResearchOrchestrator:
                     choice=tool_choice,
                 )
 
-                await self._event_store.append(
-                    run_id,
-                    "LLM_TURN",
-                    {
-                        "turn_number": turn,
-                        "model": response.model,
-                        "latency_ms": response.latency_ms,
-                        "tokens_in": response.tokens_in,
-                        "tokens_out": response.tokens_out,
-                        "used_fallback": response.used_fallback,
-                        "rate_limit_retries": response.rate_limit_retries,
-                        "tools_offered": available_names,
-                        "tools_called": [
-                            {"name": tc.name, "arguments": tc.arguments}
-                            for tc in response.tool_calls
-                        ],
-                    },
-                )
+                llm_turn_payload: dict[str, Any] = {
+                    "turn_number": turn,
+                    "model": response.model,
+                    "latency_ms": response.latency_ms,
+                    "tokens_in": response.tokens_in,
+                    "tokens_out": response.tokens_out,
+                    "used_fallback": response.used_fallback,
+                    "rate_limit_retries": response.rate_limit_retries,
+                    "tools_offered": available_names,
+                    "tools_called": [
+                        {"name": tc.name, "arguments": tc.arguments} for tc in response.tool_calls
+                    ],
+                }
+                if self._settings.DEBUG_CAPTURE_PROMPTS:
+                    llm_turn_payload["prompt_messages"] = turn_messages
+                await self._event_store.append(run_id, "LLM_TURN", llm_turn_payload)
 
                 # Append strictly OpenAI-valid assistant message before any tool outputs.
                 if response.raw_assistant_message:

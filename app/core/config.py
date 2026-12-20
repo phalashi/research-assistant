@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     LLM_FALLBACK_MODEL: str | None = None
     LLM_RPM_LIMIT: int = 10
 
+    # Optional OpenAI-compatible embeddings (defaults to local 384-dim hashed vectors for pgvector)
+    EMBEDDING_BASE_URL: str | None = None
+    EMBEDDING_API_KEY: str | None = None
+    EMBEDDING_MODEL: str | None = None
+
     # Tavily Search & Extract
     TAVILY_API_KEY: str | None = None
 
@@ -52,8 +57,10 @@ class Settings(BaseSettings):
     SCHEDULER_POLL_INTERVAL_SEC: float = 0.2
     OUTBOX_POLL_INTERVAL_SEC: float = 0.25
     OUTBOX_BACKOFF_SECONDS: tuple[float, ...] = (2.0, 4.0, 8.0, 12.0)
+    OUTBOX_DELIVERING_TIMEOUT_SEC: float = 60.0
     RUN_TIMEOUT_SEC: float = 120.0
     SOFT_DEADLINE_BUFFER_SEC: float = 25.0
 
-    # Optional hosted demo guardrails
+    # Optional hosted demo guardrails & deep prompt debugging
     DEMO_ACCESS_CODE: str | None = None
+    DEBUG_CAPTURE_PROMPTS: bool = False
