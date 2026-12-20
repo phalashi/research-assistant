@@ -134,7 +134,7 @@ def chunk_article(
     *,
     sections: list[dict[str, Any]],
     fallback_text: str,
-    max_chars: int = 1200,
+    max_chars: int = 750,
 ) -> list[PassageChunk]:
     """Deterministically chunk article sections into searchable passages."""
     source_sections = sections or (

@@ -1,0 +1,486 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from app.core.config import Settings
+from app.db.events import EventStore
+from app.db.pool import DatabasePool
+from app.engine.budget import AtomicBudgetGuard
+from app.engine.llm import LLMClient
+from app.engine.tools import ParallelToolExecutor, schemas_for
+from app.engine.verifier import CitationVerifier
+from app.knowledge.ingestor import ArticleIngestor
+from app.knowledge.retriever import PassageRetriever, RunPassageRegistry
+from app.mcp_client import WebToolClient
+
+DEFAULT_PROMPT_PATH = Path(__file__).resolve().parents[2] / "prompts" / "research_agent.md"
+
+
+@dataclass(frozen=True, slots=True)
+class RunOutcome:
+    run_id: str
+    status: str  # COMPLETED | COMPLETED_WITH_GAPS | FAILED
+    turns_used: int
+    answer: dict[str, Any] | None
+    dropped_claims: list[dict[str, Any]]
+    repair_used: bool
+    error: dict[str, Any] | None = None
+
+
+class ResearchOrchestrator:
+    """Bounded multi-turn research engine supporting continuous chat sessions."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        db: DatabasePool,
+        event_store: EventStore,
+        llm_client: LLMClient,
+        web_client: WebToolClient,
+        ingestor: ArticleIngestor,
+        retriever: PassageRetriever,
+        verifier: CitationVerifier | None = None,
+        prompt_path: Path = DEFAULT_PROMPT_PATH,
+        session_history_limit: int = 5,
+    ) -> None:
+        self._settings = settings
+        self._db = db
+        self._event_store = event_store
+        self._llm = llm_client
+        self._web_client = web_client
+        self._ingestor = ingestor
+        self._retriever = retriever
+        self._verifier = verifier or CitationVerifier()
+        self._prompt_text = prompt_path.read_text(encoding="utf-8")
+        self._session_history_limit = session_history_limit
+
+    async def _get_ready_article_count(self) -> int:
+        async with self._db.pool.acquire() as conn:
+            val = await conn.fetchval("SELECT COUNT(*) FROM articles WHERE status = 'READY';")
+        return int(val or 0)
+
+    async def _load_session_history(
+        self,
+        *,
+        session_id: str | None,
+        current_run_id: str,
+    ) -> list[dict[str, Any]]:
+        """Load recent completed turns from the same chat session for conversational continuity."""
+        if not session_id:
+            return []
+
+        async with self._db.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT question, answer_json
+                FROM research_runs
+                WHERE session_id = $1
+                  AND run_id != $2
+                  AND status IN ('COMPLETED', 'COMPLETED_WITH_GAPS')
+                  AND answer_json IS NOT NULL
+                ORDER BY created_at DESC
+                LIMIT $3;
+                """,
+                session_id,
+                current_run_id,
+                self._session_history_limit,
+            )
+
+        messages: list[dict[str, Any]] = []
+        for row in reversed(rows):
+            raw_ans = row["answer_json"]
+            ans = json.loads(raw_ans) if isinstance(raw_ans, str) else (raw_ans or {})
+            summary = str(ans.get("summary") or "").strip()
+            sources = [
+                f"{c.get('title', '')} ({c.get('canonical_url', '')})"
+                for c in ans.get("citations", [])
+                if isinstance(c, dict)
+            ]
+            assistant_text = summary
+            if sources:
+                assistant_text += "\n[Prior verified sources in KB: " + "; ".join(sources[:5]) + "]"
+            messages.append({"role": "user", "content": str(row["question"])})
+            messages.append({"role": "assistant", "content": assistant_text})
+        return messages
+
+    async def execute_run(self, run_id: str) -> RunOutcome:
+        """Execute a single research run from start to persisted answer."""
+        async with self._db.pool.acquire() as conn:
+            run_row = await conn.fetchrow(
+                """
+                SELECT run_id, question, session_id
+                FROM research_runs
+                WHERE run_id = $1;
+                """,
+                run_id,
+            )
+            if run_row is None:
+                raise RuntimeError(f"Run '{run_id}' not found.")
+            await conn.execute(
+                """
+                UPDATE research_runs
+                SET status = 'RUNNING',
+                    started_at = COALESCE(started_at, NOW()),
+                    updated_at = NOW()
+                WHERE run_id = $1;
+                """,
+                run_id,
+            )
+
+        question = str(run_row["question"])
+        session_id = str(run_row["session_id"]) if run_row["session_id"] else None
+
+        await self._event_store.append(
+            run_id,
+            "RUN_STARTED",
+            {"question": question, "session_id": session_id},
+        )
+
+        budget_guard = AtomicBudgetGuard(
+            self._db,
+            run_id,
+            max_searches=self._settings.MAX_SEARCHES_PER_RUN,
+            max_fetches=self._settings.MAX_FETCHES_PER_RUN,
+            max_fetch_failures=self._settings.MAX_FETCH_FAILURES_PER_RUN,
+            refund_failed_fetches=self._settings.REFUND_FAILED_FETCHES,
+        )
+        registry = RunPassageRegistry()
+        executor = ParallelToolExecutor(
+            run_id=run_id,
+            db=self._db,
+            event_store=self._event_store,
+            web_client=self._web_client,
+            ingestor=self._ingestor,
+            retriever=self._retriever,
+            budget_guard=budget_guard,
+            passage_registry=registry,
+            max_concurrency=3,
+        )
+
+        history_msgs = await self._load_session_history(
+            session_id=session_id,
+            current_run_id=run_id,
+        )
+        messages: list[dict[str, Any]] = [{"role": "system", "content": self._prompt_text}]
+        messages.extend(history_msgs)
+        messages.append({"role": "user", "content": question})
+
+        max_turns = self._settings.MAX_TURNS
+        repair_used = False
+        turns_used = 0
+        previous_pruned: set[str] = set()
+
+        try:
+            for turn in range(1, max_turns + 1):
+                turns_used = turn
+                snap = await budget_guard.get_snapshot()
+                collection_count = await self._get_ready_article_count()
+
+                if turn == max_turns:
+                    available_names = ["submit_final_answer"]
+                    tool_choice: str | dict[str, Any] = {
+                        "type": "function",
+                        "function": {"name": "submit_final_answer"},
+                    }
+                else:
+                    available_names = ["retrieve_passages", "submit_final_answer"]
+                    if snap.searches_remaining > 0:
+                        available_names.insert(0, "web_search")
+                    if snap.fetches_remaining > 0:
+                        insert_at = 1 if "web_search" in available_names else 0
+                        available_names.insert(insert_at, "ingest_article")
+                    tool_choice = "auto"
+
+                # Emit TOOL_PRUNED events once when a budget exhausts.
+                for bounded_tool in ("web_search", "ingest_article"):
+                    if (
+                        turn < max_turns
+                        and bounded_tool not in available_names
+                        and bounded_tool not in previous_pruned
+                    ):
+                        previous_pruned.add(bounded_tool)
+                        await self._event_store.append(
+                            run_id,
+                            "TOOL_PRUNED",
+                            {
+                                "turn_number": turn,
+                                "tool": bounded_tool,
+                                "searches_used": snap.searches_used,
+                                "fetches_used": snap.fetches_used,
+                                "fetch_failures": snap.fetch_failures,
+                            },
+                        )
+
+                async with self._db.pool.acquire() as conn:
+                    await conn.execute(
+                        """
+                        UPDATE research_runs
+                        SET turns_used = $2, updated_at = NOW()
+                        WHERE run_id = $1;
+                        """,
+                        run_id,
+                        turns_used,
+                    )
+
+                # Attach compact runtime state note to system message copy for this turn.
+                turn_state_note = (
+                    f"\n\n[Runtime State — Turn {turn}/{max_turns} | "
+                    f"KB ready articles: {collection_count} | "
+                    f"Searches remaining: {snap.searches_remaining}/{snap.searches_max} | "
+                    f"Fetches remaining: {snap.fetches_remaining}/{snap.fetches_max} | "
+                    f"Fetch failures: {snap.fetch_failures}/{snap.fetch_failures_max} | "
+                    f"Issued handles: {', '.join(sorted(registry.valid_handles)) or 'none'}]"
+                )
+                turn_messages = [
+                    {"role": "system", "content": self._prompt_text + turn_state_note},
+                    *messages[1:],
+                ]
+
+                response = await self._llm.complete(
+                    messages=turn_messages,
+                    tools=schemas_for(available_names),
+                    tool_choice=tool_choice,
+                )
+
+                await self._event_store.append(
+                    run_id,
+                    "LLM_TURN",
+                    {
+                        "turn_number": turn,
+                        "model": response.model,
+                        "latency_ms": response.latency_ms,
+                        "tokens_in": response.tokens_in,
+                        "tokens_out": response.tokens_out,
+                        "used_fallback": response.used_fallback,
+                        "rate_limit_retries": response.rate_limit_retries,
+                        "tools_offered": available_names,
+                        "tools_called": [
+                            {"name": tc.name, "arguments": tc.arguments}
+                            for tc in response.tool_calls
+                        ],
+                    },
+                )
+
+                # Append strictly OpenAI-valid assistant message before any tool outputs.
+                if response.raw_assistant_message:
+                    messages.append(response.raw_assistant_message)
+                elif response.content:
+                    messages.append({"role": "assistant", "content": response.content})
+
+                if not response.tool_calls:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "You must invoke a research tool or call submit_final_answer "
+                                "with verified P# citations."
+                            ),
+                        }
+                    )
+                    continue
+
+                submit_call = next(
+                    (tc for tc in response.tool_calls if tc.name == "submit_final_answer"),
+                    None,
+                )
+                if submit_call is not None:
+                    verification = self._verifier.verify_and_hydrate(
+                        submit_call.arguments,
+                        registry,
+                        allow_degrade=repair_used,
+                    )
+                    if verification.ok and verification.hydrated_answer is not None:
+                        return await self._persist_success(
+                            run_id=run_id,
+                            turns_used=turns_used,
+                            answer=verification.hydrated_answer,
+                            dropped_claims=verification.dropped_claims,
+                            repair_used=repair_used,
+                            model_name=response.model,
+                        )
+
+                    # Grant at most 1 citation repair turn.
+                    repair_used = True
+                    await self._event_store.append(
+                        run_id,
+                        "CITATION_REPAIR_REQUESTED",
+                        {"turn_number": turn, "errors": verification.errors},
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": submit_call.call_id,
+                            "content": json.dumps(
+                                {
+                                    "ok": False,
+                                    "error": verification.repair_feedback
+                                    or "Fix invalid citations.",
+                                }
+                            ),
+                        }
+                    )
+                    # If we were already on the final turn, perform the 1 repair call now.
+                    if turn == max_turns:
+                        repair_resp = await self._llm.complete(
+                            messages=turn_messages + messages[-2:],
+                            tools=schemas_for(["submit_final_answer"]),
+                            tool_choice={
+                                "type": "function",
+                                "function": {"name": "submit_final_answer"},
+                            },
+                        )
+                        repair_submit = next(
+                            (
+                                tc
+                                for tc in repair_resp.tool_calls
+                                if tc.name == "submit_final_answer"
+                            ),
+                            None,
+                        )
+                        if repair_submit is not None:
+                            v2 = self._verifier.verify_and_hydrate(
+                                repair_submit.arguments,
+                                registry,
+                                allow_degrade=True,
+                            )
+                            if v2.ok and v2.hydrated_answer is not None:
+                                return await self._persist_success(
+                                    run_id=run_id,
+                                    turns_used=turns_used,
+                                    answer=v2.hydrated_answer,
+                                    dropped_claims=v2.dropped_claims,
+                                    repair_used=True,
+                                    model_name=repair_resp.model,
+                                )
+                        break
+                    continue
+
+                # Execute all non-submit tool calls in parallel (Semaphore 3).
+                allowed_calls = [tc for tc in response.tool_calls if tc.name in available_names]
+                disallowed_calls = [
+                    tc for tc in response.tool_calls if tc.name not in available_names
+                ]
+                outputs = await executor.execute_batch(allowed_calls, turn_number=turn)
+                output_by_id = {o.call_id: o for o in outputs}
+
+                for tc in response.tool_calls:
+                    if tc.call_id in output_by_id:
+                        content_str = json.dumps(output_by_id[tc.call_id].output)
+                    else:
+                        content_str = json.dumps(
+                            {
+                                "ok": False,
+                                "error": f"Tool '{tc.name}' is not available on this turn.",
+                            }
+                        )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.call_id,
+                            "content": content_str,
+                        }
+                    )
+                _ = disallowed_calls
+
+            err = {"code": "MAX_TURNS_EXHAUSTED", "message": "Run finished without a valid answer."}
+            return await self._persist_failure(run_id=run_id, turns_used=turns_used, error=err)
+        except Exception as exc:
+            err = {"code": "ORCHESTRATOR_ERROR", "message": str(exc)}
+            return await self._persist_failure(run_id=run_id, turns_used=turns_used, error=err)
+
+    async def _persist_success(
+        self,
+        *,
+        run_id: str,
+        turns_used: int,
+        answer: dict[str, Any],
+        dropped_claims: list[dict[str, Any]],
+        repair_used: bool,
+        model_name: str,
+    ) -> RunOutcome:
+        has_gaps = bool(answer.get("gaps")) or bool(dropped_claims)
+        status = "COMPLETED_WITH_GAPS" if has_gaps else "COMPLETED"
+        async with self._db.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    UPDATE research_runs
+                    SET status = $2,
+                        turns_used = $3,
+                        llm_model = COALESCE(NULLIF($4, ''), llm_model),
+                        answer_json = $5::jsonb,
+                        completed_at = NOW(),
+                        updated_at = NOW()
+                    WHERE run_id = $1;
+                    """,
+                    run_id,
+                    status,
+                    turns_used,
+                    model_name,
+                    json.dumps(answer),
+                )
+                done_evt = await self._event_store.insert_in_tx(
+                    conn,
+                    run_id=run_id,
+                    event_type="RUN_COMPLETED",
+                    payload={
+                        "status": status,
+                        "turns_used": turns_used,
+                        "claim_count": len(answer.get("claims", [])),
+                        "citation_count": len(answer.get("citations", [])),
+                        "gap_count": len(answer.get("gaps", [])),
+                    },
+                )
+        self._event_store.hub.publish(done_evt)
+        return RunOutcome(
+            run_id=run_id,
+            status=status,
+            turns_used=turns_used,
+            answer=answer,
+            dropped_claims=dropped_claims,
+            repair_used=repair_used,
+        )
+
+    async def _persist_failure(
+        self,
+        *,
+        run_id: str,
+        turns_used: int,
+        error: dict[str, Any],
+    ) -> RunOutcome:
+        async with self._db.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    UPDATE research_runs
+                    SET status = 'FAILED',
+                        turns_used = $2,
+                        error_json = $3::jsonb,
+                        completed_at = NOW(),
+                        updated_at = NOW()
+                    WHERE run_id = $1;
+                    """,
+                    run_id,
+                    turns_used,
+                    json.dumps(error),
+                )
+                fail_evt = await self._event_store.insert_in_tx(
+                    conn,
+                    run_id=run_id,
+                    event_type="RUN_FAILED",
+                    payload=error,
+                )
+        self._event_store.hub.publish(fail_evt)
+        return RunOutcome(
+            run_id=run_id,
+            status="FAILED",
+            turns_used=turns_used,
+            answer=None,
+            dropped_claims=[],
+            repair_used=False,
+            error=error,
+        )

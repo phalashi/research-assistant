@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 class CreateRunRequest(BaseModel):
     request_id: str | None = Field(default=None, min_length=1, max_length=200)
+    session_id: str | None = Field(default=None, min_length=1, max_length=120)
     question: str = Field(min_length=3, max_length=2000)
     callback_url: str | None = Field(default=None, max_length=2048)
 
@@ -19,6 +20,7 @@ class RunLinks(BaseModel):
 class CreateRunResponse(BaseModel):
     run_id: str
     request_id: str
+    session_id: str | None = None
     status: str
     replayed: bool = False
     links: RunLinks
@@ -73,6 +75,7 @@ class NotificationSummary(BaseModel):
 class RunDetailResponse(BaseModel):
     run_id: str
     request_id: str
+    session_id: str | None = None
     question: str
     status: str
     budgets: RunBudgets
@@ -93,6 +96,7 @@ class RunDetailResponse(BaseModel):
 class RunSummaryItem(BaseModel):
     run_id: str
     request_id: str
+    session_id: str | None = None
     question: str
     status: str
     searches_used: int

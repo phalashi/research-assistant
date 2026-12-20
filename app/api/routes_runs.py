@@ -76,10 +76,16 @@ def _resolve_callback_url(payload: CreateRunRequest, settings: Settings) -> str:
         raise HTTPException(status_code=422, detail=f"Invalid callback_url: {exc}") from exc
 
 
-def _replay_response(request_id: str, existing_run_id: str, existing_status: str) -> JSONResponse:
+def _replay_response(
+    request_id: str,
+    existing_run_id: str,
+    existing_status: str,
+    existing_session_id: str | None = None,
+) -> JSONResponse:
     body = CreateRunResponse(
         run_id=existing_run_id,
         request_id=request_id,
+        session_id=existing_session_id,
         status=existing_status,
         replayed=True,
         links=_links_for(existing_run_id),
@@ -118,7 +124,12 @@ async def create_run(request: Request, payload: CreateRunRequest) -> Any:
     request_id = _resolve_request_id(request, payload)
     callback_url = _resolve_callback_url(payload, settings)
     question = payload.question.strip()
-    req_hash = canonical_request_hash(question=question, callback_url=callback_url)
+    session_id = payload.session_id.strip() if payload.session_id else None
+    req_hash = canonical_request_hash(
+        question=question,
+        callback_url=callback_url,
+        session_id=session_id,
+    )
     new_run_id = new_id("run")
 
     created_event: RunEvent | None = None
@@ -128,7 +139,7 @@ async def create_run(request: Request, payload: CreateRunRequest) -> Any:
             # Check queue depth only if this is not an existing request_id replay.
             existing = await conn.fetchrow(
                 """
-                SELECT run_id, status, request_hash
+                SELECT run_id, status, request_hash, session_id
                 FROM research_runs
                 WHERE request_id = $1;
                 """,
@@ -137,8 +148,11 @@ async def create_run(request: Request, payload: CreateRunRequest) -> Any:
             if existing is not None:
                 existing_run_id = str(existing["run_id"])
                 existing_status = str(existing["status"])
+                existing_session = str(existing["session_id"]) if existing["session_id"] else None
                 if str(existing["request_hash"]) == req_hash:
-                    return _replay_response(request_id, existing_run_id, existing_status)
+                    return _replay_response(
+                        request_id, existing_run_id, existing_status, existing_session
+                    )
                 return _mismatch_response(request_id, existing_run_id, existing_status)
 
             queued_count = int(
@@ -161,16 +175,17 @@ async def create_run(request: Request, payload: CreateRunRequest) -> Any:
             inserted = await conn.fetchrow(
                 """
                 INSERT INTO research_runs (
-                    run_id, request_id, request_hash, question, status,
+                    run_id, request_id, request_hash, session_id, question, status,
                     llm_model, callback_url
                 )
-                VALUES ($1, $2, $3, $4, 'QUEUED', $5, $6)
+                VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6, $7)
                 ON CONFLICT (request_id) DO NOTHING
                 RETURNING run_id, status;
                 """,
                 new_run_id,
                 request_id,
                 req_hash,
+                session_id,
                 question,
                 settings.LLM_MODEL,
                 callback_url,
@@ -180,7 +195,7 @@ async def create_run(request: Request, payload: CreateRunRequest) -> Any:
                 # Lost race against concurrent duplicate request_id.
                 winner = await conn.fetchrow(
                     """
-                    SELECT run_id, status, request_hash
+                    SELECT run_id, status, request_hash, session_id
                     FROM research_runs
                     WHERE request_id = $1;
                     """,
@@ -189,8 +204,9 @@ async def create_run(request: Request, payload: CreateRunRequest) -> Any:
                 assert winner is not None
                 winner_id = str(winner["run_id"])
                 winner_status = str(winner["status"])
+                winner_session = str(winner["session_id"]) if winner["session_id"] else None
                 if str(winner["request_hash"]) == req_hash:
-                    return _replay_response(request_id, winner_id, winner_status)
+                    return _replay_response(request_id, winner_id, winner_status, winner_session)
                 return _mismatch_response(request_id, winner_id, winner_status)
 
             # Guarantee 1:1..N on run_events inside the exact same transaction.
@@ -198,7 +214,12 @@ async def create_run(request: Request, payload: CreateRunRequest) -> Any:
                 conn,
                 run_id=new_run_id,
                 event_type="RUN_CREATED",
-                payload={"request_id": request_id, "question": question, "status": "QUEUED"},
+                payload={
+                    "request_id": request_id,
+                    "session_id": session_id,
+                    "question": question,
+                    "status": "QUEUED",
+                },
             )
 
     if created_event is not None:
@@ -207,6 +228,7 @@ async def create_run(request: Request, payload: CreateRunRequest) -> Any:
     return CreateRunResponse(
         run_id=new_run_id,
         request_id=request_id,
+        session_id=session_id,
         status="QUEUED",
         replayed=False,
         links=_links_for(new_run_id),
@@ -216,29 +238,49 @@ async def create_run(request: Request, payload: CreateRunRequest) -> Any:
 @router.get("", response_model=RunListResponse)
 async def list_runs(
     request: Request,
+    session_id: str | None = Query(default=None),
     limit: int = Query(default=25, ge=1, le=100),
 ) -> RunListResponse:
     db: DatabasePool = request.app.state.db
     async with db.pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT
-                r.run_id, r.request_id, r.question, r.status,
-                r.searches_used, r.fetches_used, r.fetch_failures, r.turns_used,
-                r.created_at, r.completed_at,
-                n.status AS notification_status
-            FROM research_runs r
-            LEFT JOIN notification_outbox n ON n.run_id = r.run_id
-            ORDER BY r.created_at DESC
-            LIMIT $1;
-            """,
-            limit,
-        )
+        if session_id:
+            rows = await conn.fetch(
+                """
+                SELECT
+                    r.run_id, r.request_id, r.session_id, r.question, r.status,
+                    r.searches_used, r.fetches_used, r.fetch_failures, r.turns_used,
+                    r.created_at, r.completed_at,
+                    n.status AS notification_status
+                FROM research_runs r
+                LEFT JOIN notification_outbox n ON n.run_id = r.run_id
+                WHERE r.session_id = $1
+                ORDER BY r.created_at ASC
+                LIMIT $2;
+                """,
+                session_id.strip(),
+                limit,
+            )
+        else:
+            rows = await conn.fetch(
+                """
+                SELECT
+                    r.run_id, r.request_id, r.session_id, r.question, r.status,
+                    r.searches_used, r.fetches_used, r.fetch_failures, r.turns_used,
+                    r.created_at, r.completed_at,
+                    n.status AS notification_status
+                FROM research_runs r
+                LEFT JOIN notification_outbox n ON n.run_id = r.run_id
+                ORDER BY r.created_at DESC
+                LIMIT $1;
+                """,
+                limit,
+            )
     return RunListResponse(
         runs=[
             RunSummaryItem(
                 run_id=str(row["run_id"]),
                 request_id=str(row["request_id"]),
+                session_id=str(row["session_id"]) if row["session_id"] else None,
                 question=str(row["question"]),
                 status=str(row["status"]),
                 searches_used=int(row["searches_used"]),
@@ -326,6 +368,7 @@ async def get_run(request: Request, run_id: str) -> RunDetailResponse:
     return RunDetailResponse(
         run_id=str(run_row["run_id"]),
         request_id=str(run_row["request_id"]),
+        session_id=str(run_row["session_id"]) if run_row["session_id"] else None,
         question=str(run_row["question"]),
         status=str(run_row["status"]),
         budgets=RunBudgets(

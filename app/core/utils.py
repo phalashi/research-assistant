@@ -33,11 +33,18 @@ def normalize_whitespace(text: str) -> str:
     return " ".join(text.strip().split())
 
 
-def canonical_request_hash(*, question: str, callback_url: str) -> str:
+def canonical_request_hash(
+    *,
+    question: str,
+    callback_url: str,
+    session_id: str | None = None,
+) -> str:
     """Compute a deterministic SHA-256 hash of a run submission payload."""
-    canonical = {
+    canonical: dict[str, str] = {
         "question": normalize_whitespace(question),
         "callback_url": callback_url.strip(),
     }
+    if session_id:
+        canonical["session_id"] = session_id.strip()
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
