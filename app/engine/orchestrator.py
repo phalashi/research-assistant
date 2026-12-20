@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.assessment import ProcessHealthStats, assess_research_run
 from app.core.config import Settings
 from app.db.events import EventStore
 from app.db.pool import DatabasePool
@@ -25,6 +26,7 @@ class RunOutcome:
     status: str  # COMPLETED | COMPLETED_WITH_GAPS | FAILED
     turns_used: int
     answer: dict[str, Any] | None
+    assessment: dict[str, Any] | None
     dropped_claims: list[dict[str, Any]]
     repair_used: bool
     error: dict[str, Any] | None = None
@@ -296,8 +298,10 @@ class ResearchOrchestrator:
                     if verification.ok and verification.hydrated_answer is not None:
                         return await self._persist_success(
                             run_id=run_id,
+                            question=question,
                             turns_used=turns_used,
                             answer=verification.hydrated_answer,
+                            registry=registry,
                             dropped_claims=verification.dropped_claims,
                             repair_used=repair_used,
                             model_name=response.model,
@@ -350,8 +354,10 @@ class ResearchOrchestrator:
                             if v2.ok and v2.hydrated_answer is not None:
                                 return await self._persist_success(
                                     run_id=run_id,
+                                    question=question,
                                     turns_used=turns_used,
                                     answer=v2.hydrated_answer,
+                                    registry=registry,
                                     dropped_claims=v2.dropped_claims,
                                     repair_used=True,
                                     model_name=repair_resp.model,
@@ -392,18 +398,79 @@ class ResearchOrchestrator:
             err = {"code": "ORCHESTRATOR_ERROR", "message": str(exc)}
             return await self._persist_failure(run_id=run_id, turns_used=turns_used, error=err)
 
-    async def _persist_success(
+    async def _collect_process_health(
         self,
         *,
         run_id: str,
         turns_used: int,
+        repair_used: bool,
+    ) -> ProcessHealthStats:
+        async with self._db.pool.acquire() as conn:
+            run_counts = await conn.fetchrow(
+                """
+                SELECT searches_used, fetches_used, fetch_failures
+                FROM research_runs
+                WHERE run_id = $1;
+                """,
+                run_id,
+            )
+            art_modes = await conn.fetch(
+                """
+                SELECT resolution_mode, COUNT(*) AS cnt
+                FROM run_articles
+                WHERE run_id = $1
+                GROUP BY resolution_mode;
+                """,
+                run_id,
+            )
+            policy_rejections = int(
+                await conn.fetchval(
+                    """
+                    SELECT COUNT(*)
+                    FROM run_events
+                    WHERE run_id = $1 AND event_type = 'URL_POLICY_REJECTED';
+                    """,
+                    run_id,
+                )
+                or 0
+            )
+        mode_map = {str(r["resolution_mode"]): int(r["cnt"]) for r in art_modes}
+        return ProcessHealthStats(
+            turns_used=turns_used,
+            searches_used=int(run_counts["searches_used"]) if run_counts else 0,
+            fetches_used=int(run_counts["fetches_used"]) if run_counts else 0,
+            fetch_failures=int(run_counts["fetch_failures"]) if run_counts else 0,
+            cache_hits=mode_map.get("REUSED_CACHE", 0),
+            singleflight_waits=mode_map.get("WAITED_SINGLEFLIGHT", 0),
+            policy_rejections=policy_rejections,
+            citation_repair_used=repair_used,
+        )
+
+    async def _persist_success(
+        self,
+        *,
+        run_id: str,
+        question: str,
+        turns_used: int,
         answer: dict[str, Any],
+        registry: RunPassageRegistry,
         dropped_claims: list[dict[str, Any]],
         repair_used: bool,
         model_name: str,
     ) -> RunOutcome:
-        has_gaps = bool(answer.get("gaps")) or bool(dropped_claims)
-        status = "COMPLETED_WITH_GAPS" if has_gaps else "COMPLETED"
+        stats = await self._collect_process_health(
+            run_id=run_id,
+            turns_used=turns_used,
+            repair_used=repair_used,
+        )
+        assessment = assess_research_run(
+            question=question,
+            answer=answer,
+            registry=registry,
+            dropped_claims=dropped_claims,
+            stats=stats,
+        )
+        status = str(assessment["recommended_status"])
         async with self._db.pool.acquire() as conn:
             async with conn.transaction():
                 await conn.execute(
@@ -413,6 +480,7 @@ class ResearchOrchestrator:
                         turns_used = $3,
                         llm_model = COALESCE(NULLIF($4, ''), llm_model),
                         answer_json = $5::jsonb,
+                        assessment_json = $6::jsonb,
                         completed_at = NOW(),
                         updated_at = NOW()
                     WHERE run_id = $1;
@@ -422,6 +490,22 @@ class ResearchOrchestrator:
                     turns_used,
                     model_name,
                     json.dumps(answer),
+                    json.dumps(assessment),
+                )
+                assess_evt = await self._event_store.insert_in_tx(
+                    conn,
+                    run_id=run_id,
+                    event_type="ASSESSMENT_COMPUTED",
+                    payload={
+                        "recommended_status": status,
+                        "llm_confidence": assessment["confidence"]["llm_reported"],
+                        "system_confidence": assessment["confidence"]["system_computed"],
+                        "score": assessment["confidence"]["score"],
+                        "overconfidence_warning": assessment["confidence"][
+                            "overconfidence_warning"
+                        ],
+                        "system_gap_count": len(assessment["coverage"]["system_gaps"]),
+                    },
                 )
                 done_evt = await self._event_store.insert_in_tx(
                     conn,
@@ -432,15 +516,18 @@ class ResearchOrchestrator:
                         "turns_used": turns_used,
                         "claim_count": len(answer.get("claims", [])),
                         "citation_count": len(answer.get("citations", [])),
-                        "gap_count": len(answer.get("gaps", [])),
+                        "gap_count": len(answer.get("gaps", []))
+                        + len(assessment["coverage"]["system_gaps"]),
                     },
                 )
+        self._event_store.hub.publish(assess_evt)
         self._event_store.hub.publish(done_evt)
         return RunOutcome(
             run_id=run_id,
             status=status,
             turns_used=turns_used,
             answer=answer,
+            assessment=assessment,
             dropped_claims=dropped_claims,
             repair_used=repair_used,
         )
@@ -480,6 +567,7 @@ class ResearchOrchestrator:
             status="FAILED",
             turns_used=turns_used,
             answer=None,
+            assessment=None,
             dropped_claims=[],
             repair_used=False,
             error=error,
