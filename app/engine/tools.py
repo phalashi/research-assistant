@@ -5,7 +5,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-from app.core.utils import new_id
+from app.core.utils import new_id, normalize_whitespace
 from app.db.events import EventStore
 from app.db.pool import DatabasePool
 from app.engine.budget import AtomicBudgetGuard
@@ -184,6 +184,7 @@ class ParallelToolExecutor:
         self._registry = passage_registry
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._emitted_handles: set[str] = set()
+        self._search_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
     async def execute_batch(
         self,
@@ -232,6 +233,11 @@ class ParallelToolExecutor:
         if scope not in {"wikipedia", "web"}:
             scope = "wikipedia"
         rationale = str(args.get("rationale") or "").strip()
+
+        cache_key = (scope, normalize_whitespace(query).lower())
+        cached_search = self._search_cache.get(cache_key)
+        if cached_search is not None:
+            return {**cached_search, "reused_search": True}
 
         ordinal = await self._budget_guard.reserve_search()
         if ordinal is None:
@@ -307,7 +313,7 @@ class ParallelToolExecutor:
                 "status": status,
             },
         )
-        return {
+        result_payload = {
             "ok": True,
             "search_ordinal": ordinal,
             "scope": scope,
@@ -315,6 +321,8 @@ class ParallelToolExecutor:
             "results": filtered_results,
             "error": raw.get("error") if not filtered_results else None,
         }
+        self._search_cache[cache_key] = result_payload
+        return result_payload
 
     async def _run_ingest_article(self, args: dict[str, Any]) -> dict[str, Any]:
         url = str(args.get("url") or "").strip()
@@ -335,7 +343,7 @@ class ParallelToolExecutor:
                 "error": exc.message,
             }
 
-        return {
+        payload: dict[str, Any] = {
             "ok": res.ok,
             "article_id": res.article_id,
             "canonical_url": res.canonical_url,
@@ -346,6 +354,26 @@ class ParallelToolExecutor:
             "passage_count": res.passage_count,
             "error": res.error,
         }
+        if res.ok and res.article_id:
+            lead = await self._retriever.get_lead_passage(
+                article_id=res.article_id,
+                registry=self._registry,
+            )
+            if lead is not None:
+                if lead.handle in self._emitted_handles:
+                    payload["lead_passage"] = {
+                        "handle": lead.handle,
+                        "section_title": lead.section_title,
+                        "note": f"Already provided earlier as {lead.handle}.",
+                    }
+                else:
+                    self._emitted_handles.add(lead.handle)
+                    payload["lead_passage"] = {
+                        "handle": lead.handle,
+                        "section_title": lead.section_title,
+                        "content": lead.fenced_text,
+                    }
+        return payload
 
     async def _run_retrieve_passages(self, args: dict[str, Any]) -> dict[str, Any]:
         query = str(args.get("query") or "").strip()

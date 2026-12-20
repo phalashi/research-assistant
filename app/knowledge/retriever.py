@@ -106,6 +106,40 @@ class PassageRetriever:
     def __init__(self, db: DatabasePool) -> None:
         self._db = db
 
+    async def get_lead_passage(
+        self,
+        *,
+        article_id: str,
+        registry: RunPassageRegistry,
+    ) -> IssuedPassage | None:
+        """Fetch and register the lead (chunk_index=0) passage for an ingested article."""
+        async with self._db.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT
+                    p.passage_id, p.article_id, p.section_title, p.content,
+                    a.canonical_url, a.title, a.is_wikipedia
+                FROM passages p
+                JOIN articles a ON a.article_id = p.article_id
+                WHERE p.article_id = $1 AND a.status = 'READY'
+                ORDER BY p.chunk_index ASC
+                LIMIT 1;
+                """,
+                article_id,
+            )
+        if row is None:
+            return None
+        return registry.register(
+            passage_id=str(row["passage_id"]),
+            article_id=str(row["article_id"]),
+            canonical_url=str(row["canonical_url"]),
+            title=str(row["title"] or ""),
+            is_wikipedia=bool(row["is_wikipedia"]),
+            section_title=str(row["section_title"] or ""),
+            content=str(row["content"]),
+            score=1.0,
+        )
+
     async def retrieve(
         self,
         *,

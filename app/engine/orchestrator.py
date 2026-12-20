@@ -60,10 +60,49 @@ class ResearchOrchestrator:
         self._prompt_text = prompt_path.read_text(encoding="utf-8")
         self._session_history_limit = session_history_limit
 
-    async def _get_ready_article_count(self) -> int:
+    @staticmethod
+    def _compact_turn_messages(
+        *,
+        system_content: str,
+        body_messages: list[dict[str, Any]],
+        max_chars: int = 16000,
+    ) -> list[dict[str, Any]]:
+        """Keep total prompt size safely below free-tier token caps (e.g. Groq 7k-8k TPM)."""
+        msgs = [{"role": "system", "content": system_content}, *body_messages]
+        total_chars = sum(len(str(m.get("content") or "")) for m in msgs)
+        if total_chars <= max_chars:
+            return msgs
+
+        compacted: list[dict[str, Any]] = [msgs[0]]
+        # Keep the newest 4 messages untouched; trim verbose older tool payloads.
+        cutoff = max(1, len(msgs) - 4)
+        for idx, msg in enumerate(msgs[1:], start=1):
+            if idx < cutoff and msg.get("role") == "tool":
+                raw = str(msg.get("content") or "")
+                if len(raw) > 500:
+                    compacted.append(
+                        {**msg, "content": raw[:480] + "... [compacted older tool output]"}
+                    )
+                    continue
+            compacted.append(msg)
+        return compacted
+
+    async def _get_ready_articles_info(self, limit: int = 20) -> tuple[int, list[str]]:
         async with self._db.pool.acquire() as conn:
-            val = await conn.fetchval("SELECT COUNT(*) FROM articles WHERE status = 'READY';")
-        return int(val or 0)
+            total = int(
+                await conn.fetchval("SELECT COUNT(*) FROM articles WHERE status = 'READY';") or 0
+            )
+            rows = await conn.fetch(
+                """
+                SELECT title
+                FROM articles
+                WHERE status = 'READY' AND title IS NOT NULL
+                ORDER BY updated_at DESC
+                LIMIT $1;
+                """,
+                limit,
+            )
+        return total, [str(r["title"]) for r in rows]
 
     async def _load_session_history(
         self,
@@ -180,7 +219,7 @@ class ResearchOrchestrator:
             for turn in range(1, max_turns + 1):
                 turns_used = turn
                 snap = await budget_guard.get_snapshot()
-                collection_count = await self._get_ready_article_count()
+                collection_count, kb_titles = await self._get_ready_articles_info()
 
                 if turn == max_turns:
                     available_names = ["submit_final_answer"]
@@ -229,18 +268,24 @@ class ResearchOrchestrator:
                     )
 
                 # Attach compact runtime state note to system message copy for this turn.
+                kb_label = (
+                    f"{collection_count} ({', '.join(kb_titles)})"
+                    if kb_titles
+                    else str(collection_count)
+                )
                 turn_state_note = (
                     f"\n\n[Runtime State — Turn {turn}/{max_turns} | "
-                    f"KB ready articles: {collection_count} | "
+                    f"KB ready articles: {kb_label} | "
                     f"Searches remaining: {snap.searches_remaining}/{snap.searches_max} | "
                     f"Fetches remaining: {snap.fetches_remaining}/{snap.fetches_max} | "
                     f"Fetch failures: {snap.fetch_failures}/{snap.fetch_failures_max} | "
                     f"Issued handles: {', '.join(sorted(registry.valid_handles)) or 'none'}]"
                 )
-                turn_messages = [
-                    {"role": "system", "content": self._prompt_text + turn_state_note},
-                    *messages[1:],
-                ]
+                turn_messages = self._compact_turn_messages(
+                    system_content=self._prompt_text + turn_state_note,
+                    body_messages=messages[1:],
+                    max_chars=16000,
+                )
 
                 response = await self._llm.complete(
                     messages=turn_messages,

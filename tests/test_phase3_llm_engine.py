@@ -500,3 +500,66 @@ async def test_continuous_two_turn_chat_session_and_citation_repair(
     # Zero additional web searches or fetches needed on Turn 2!
     assert len(web.search_calls) == 1
     assert len(web.fetch_calls) == 1
+    # Runtime state on Turn 2 lists the persisted KB article title ("Google").
+    assert "KB ready articles: 1 (Google)" in llm_turn2.seen_messages[0][0]["content"]
+
+
+async def test_duplicate_search_dedup_and_ingest_lead_passage(
+    db_pool: DatabasePool,
+    test_settings: Settings,
+) -> None:
+    run_id = await _seed_run(db_pool, "dedup-lead-1", "Who founded Google?")
+    event_store = EventStore(db_pool, EventHub())
+    web = _StubWebClient()
+    ingestor = ArticleIngestor(db_pool, event_store, web, resolve_host=lambda _h: ["198.35.26.96"])
+    retriever = PassageRetriever(db_pool)
+
+    # Duplicate web_search -> 0 extra budget; ingest_article -> returns P1 lead_passage directly!
+    llm = _ScriptedLLM(
+        [
+            _mk_tool_resp("s1", "web_search", {"query": "Google founders", "scope": "wikipedia"}),
+            _mk_tool_resp(
+                "s2", "web_search", {"query": "  google   FOUNDERS ", "scope": "wikipedia"}
+            ),
+            _mk_tool_resp("i1", "ingest_article", {"url": "https://en.wikipedia.org/wiki/Google"}),
+            # Submit directly citing P1 from ingest_article's lead_passage (no retrieve_passages)!
+            _mk_tool_resp(
+                "f1",
+                "submit_final_answer",
+                {
+                    "summary": "Google was founded in 1998 by Larry Page and Sergey Brin.",
+                    "claims": [
+                        {
+                            "text": (
+                                "Google was founded on September 4, 1998, by Lawrence Edward "
+                                "Page (Larry Page) and Sergey Mikhaylovich Brin (Sergey Brin)."
+                            ),
+                            "citations": ["P1"],
+                        }
+                    ],
+                    "gaps": [],
+                    "confidence": "high",
+                },
+            ),
+        ]
+    )
+
+    orch = ResearchOrchestrator(
+        settings=test_settings,
+        db=db_pool,
+        event_store=event_store,
+        llm_client=llm,
+        web_client=web,
+        ingestor=ingestor,
+        retriever=retriever,
+    )
+    outcome = await orch.execute_run(run_id)
+    assert outcome.status == "COMPLETED"
+    assert len(web.search_calls) == 1
+    assert len(web.fetch_calls) == 1
+    # Verify only 1 search was charged in DB despite 2 identical web_search calls.
+    async with db_pool.pool.acquire() as conn:
+        searches_used = await conn.fetchval(
+            "SELECT searches_used FROM research_runs WHERE run_id = $1;", run_id
+        )
+    assert searches_used == 1
