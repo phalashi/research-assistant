@@ -76,7 +76,10 @@ def _extract_html_readable(html: str, url: str) -> tuple[str, list[dict[str, str
     current_chunks: list[str] = []
 
     for elem in root.find_all(["h1", "h2", "h3", "p", "li"]):
-        text = " ".join(elem.get_text(" ", strip=True).split())
+        # Avoid duplicating text when HTML nests <p> inside <li> (e.g. Sphinx docs).
+        if elem.name == "li" and elem.find("p") is not None:
+            continue
+        text = " ".join(elem.get_text(" ", strip=True).split()).rstrip("¶").strip()
         if not text:
             continue
         if elem.name in {"h1", "h2", "h3"}:

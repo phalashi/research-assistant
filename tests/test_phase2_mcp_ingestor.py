@@ -134,9 +134,10 @@ def test_fetch_webpage_mediawiki_redirect_generic_html_and_tavily_extract() -> N
         if "example.org/article" in url_str:
             html = (
                 "<html><head><title>Web Article</title></head>"
-                "<body><nav>Menu</nav><main><h1>Web Article</h1>"
+                "<body><nav>Menu</nav><main><h1>Web Article ¶</h1>"
                 "<p>This is a clean paragraph with more than eighty characters of "
                 "meaningful readable content for extraction testing.</p>"
+                "<ul><li><p>Unique bullet item.</p></li></ul>"
                 "<h2>Details</h2><p>Second section text.</p></main></body></html>"
             )
             return httpx.Response(200, text=html)
@@ -171,6 +172,8 @@ def test_fetch_webpage_mediawiki_redirect_generic_html_and_tavily_extract() -> N
         assert web["title"] == "Web Article"
         assert "Menu" not in web["text"]
         assert "Second section text." in web["text"]
+        assert web["text"].count("Unique bullet item.") == 1
+        assert "¶" not in web["text"]
 
         recovered = execute_fetch_webpage(
             "https://example.org/blocked", api_key="tvly-test", client=http
@@ -195,6 +198,13 @@ def test_url_canonicalization_namespace_blocking_and_ssrf() -> None:
     )
     assert c1.url == "https://en.wikipedia.org/wiki/Alan_Turing"
     assert c1.is_wikipedia is True
+
+    c1_rest = canonicalize_and_validate_url(
+        "https://en.wikipedia.org/api/rest_v1/page/html/Alan_Turing",
+        resolve_host=lambda _h: ["198.35.26.96"],
+    )
+    assert c1_rest.url == "https://en.wikipedia.org/wiki/Alan_Turing"
+    assert c1_rest.is_wikipedia is True
 
     c2 = canonicalize_and_validate_url(
         "https://Example.ORG/docs/page/?utm_source=twitter&id=42#top",

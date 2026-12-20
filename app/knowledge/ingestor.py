@@ -83,12 +83,15 @@ def canonicalize_and_validate_url(
     host = (parsed.hostname or "").lower()
 
     if host in {"en.wikipedia.org", "en.m.wikipedia.org"}:
-        if not parsed.path.startswith("/wiki/"):
+        if parsed.path.startswith("/wiki/"):
+            raw_title = unquote(parsed.path.removeprefix("/wiki/")).strip()
+        elif parsed.path.startswith("/api/rest_v1/page/html/"):
+            raw_title = unquote(parsed.path.removeprefix("/api/rest_v1/page/html/")).strip()
+        else:
             raise URLPolicyError(
                 "NON_ARTICLE_WIKIPEDIA_PATH",
                 f"Only English Wikipedia /wiki/ article URLs are allowed: {cleaned}",
             )
-        raw_title = unquote(parsed.path.removeprefix("/wiki/")).strip()
         if not raw_title:
             raise URLPolicyError("EMPTY_WIKIPEDIA_TITLE", "Wikipedia article title is empty.")
         lower_title = raw_title.lower()
