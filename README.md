@@ -8,8 +8,7 @@
 An evidence-grounded, continuous-chat **Research Assistant** built with **FastAPI**, **PostgreSQL 16 + `pgvector`** (`asyncpg`, hybrid `tsvector` + HNSW cosine Reciprocal Rank Fusion, `FOR UPDATE SKIP LOCKED`), the official **`mcp` Python SDK (`stdio`)**, **Server-Sent Events (SSE)**, and a **transactional HMAC webhook outbox** — with zero third-party agent frameworks (no LangChain / LangGraph / CrewAI).
 
 > **Live Demo**: https://research-assistant-mkwk.onrender.com  
-> *(Hosted on Render's free tier + Neon Postgres 16; first load after 15 min idle takes ~30–45s to wake up.)*  
-> **Presenter Guide**: See [`docs/DEMO_SCRIPT.md`](docs/DEMO_SCRIPT.md) for a step-by-step live walkthrough covering every feature, test case, and UI option.
+> *(Hosted on Render's free tier + Neon Postgres 16; first load after 15 min idle takes ~30–45s to wake up.)*
 
 ---
 
