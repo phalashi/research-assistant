@@ -388,8 +388,17 @@
         }
         renderTurnCard(runId);
 
-        if (t === "RUN_COMPLETED" || t === "RUN_FAILED" || t === "NOTIFICATION_UPDATED") {
-          fetchRunDetail(runId);
+        if (
+          t === "SLOT_CLAIMED" ||
+          t === "ARTICLE_INGESTED" ||
+          t === "ARTICLE_REUSED_CACHE" ||
+          t === "RUN_COMPLETED" ||
+          t === "RUN_FAILED" ||
+          t === "NOTIFICATION_UPDATED"
+        ) {
+          if (t === "RUN_COMPLETED" || t === "RUN_FAILED" || t === "NOTIFICATION_UPDATED") {
+            fetchRunDetail(runId);
+          }
           refreshSystemPanels();
         }
       } catch {
@@ -480,6 +489,7 @@
     const runs = (data.runs || []).slice().reverse(); // oldest first
     if (!runs.length) {
       els.emptyState.style.display = "block";
+      refreshSystemPanels();
       return;
     }
 
@@ -531,92 +541,101 @@
   }
 
   async function refreshSystemPanels() {
-    try {
-      const [hRes, sRes, kRes, dRes, rRes] = await Promise.all([
-        fetch("/healthz"),
-        fetch("/v1/system/slots"),
-        fetch("/v1/kb/articles"),
-        fetch("/_webhook-receiver/deliveries"),
-        fetch("/v1/runs?limit=50"),
-      ]);
-      if (hRes.ok) {
-        const h = await hRes.json();
-        els.healthPill.textContent = `DB: ${h.database} | Active: ${h.active_slots}/2 | Queued: ${h.queued_runs}`;
-        els.healthPill.className = `pill ${h.status === "ok" ? "pill-ok" : "pill-err"}`;
-      }
-      if (rRes.ok) {
-        const rData = await rRes.json();
-        const bySession = new Map();
-        for (const run of rData.runs || []) {
-          const sid = run.session_id || run.run_id;
-          if (!bySession.has(sid)) {
-            bySession.set(sid, {
-              sessionId: sid,
-              latestQuestion: run.question,
-              latestStatus: run.status,
-              count: 1,
-            });
-          } else {
-            bySession.get(sid).count += 1;
-          }
-        }
-        const sessions = Array.from(bySession.values());
-        els.sessionsCount.textContent = String(sessions.length);
-        els.sessionsList.innerHTML = sessions.length
-          ? sessions
-              .map(
-                (s) =>
-                  `<div class="list-item clickable ${s.sessionId === activeSessionId ? "active-session" : ""}" data-session-id="${esc(s.sessionId)}">
-                     <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"><strong>${esc(s.latestQuestion)}</strong></div>
-                     <div class="muted mono">
-                       <span class="pill ${statusPillClass(s.latestStatus)}">${esc(s.latestStatus)}</span>
-                       ${s.count} turn${s.count > 1 ? "s" : ""} · ${esc(s.sessionId.slice(0, 14))}
-                     </div>
-                   </div>`
-              )
-              .join("")
-          : `<div class="muted" style="font-size:12px;">No saved chats yet.</div>`;
-      }
-      if (sRes.ok) {
-        const s = await sRes.json();
-        els.slotsList.innerHTML = (s.slots || [])
-          .map(
-            (slot) =>
-              `<div class="list-item">
-                 <strong>Slot ${slot.slot_id}</strong>:
-                 ${slot.run_id ? `<span class="pill pill-info">BUSY</span> <span class="mono">${esc(slot.run_id)}</span>` : `<span class="pill pill-ok">FREE</span>`}
-               </div>`
-          )
-          .join("");
-      }
-      if (kRes.ok) {
-        const k = await kRes.json();
-        cachedKbArticles = k.articles || [];
-        renderKbList();
-      }
-      if (dRes.ok) {
-        const d = await dRes.json();
-        els.receiverMode.textContent =
-          d.mode === "fail_next_n" ? `fail next ${d.remaining_failures}` : d.mode;
-        els.receiverMode.className = `pill ${d.mode === "healthy" ? "pill-ok" : "pill-err"}`;
-        const list = d.deliveries || [];
-        els.deliveriesList.innerHTML = list.length
-          ? list
-              .slice(0, 12)
-              .map(
-                (item) =>
-                  `<div class="list-item">
-                     <span class="pill ${item.http_status === 200 ? "pill-ok" : "pill-err"}">${item.http_status}</span>
-                     <span class="pill ${item.signature_valid ? "pill-ok" : "pill-err"}">${item.signature_valid ? "HMAC OK" : "HMAC BAD"}</span>
-                     <span class="mono">${esc(item.run_id || "")}</span>
-                   </div>`
-              )
-              .join("")
-          : `<div class="muted" style="font-size:12px;">No deliveries yet.</div>`;
-      }
-    } catch {
+    const fetchJson = async (url) => {
+      const resp = await fetch(url, { cache: "no-store" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return resp.json();
+    };
+
+    const [hRes, sRes, kRes, dRes, rRes] = await Promise.allSettled([
+      fetchJson("/healthz"),
+      fetchJson("/v1/system/slots"),
+      fetchJson("/v1/kb/articles"),
+      fetchJson("/_webhook-receiver/deliveries"),
+      fetchJson("/v1/runs?limit=50"),
+    ]);
+
+    if (hRes.status === "fulfilled") {
+      const h = hRes.value;
+      els.healthPill.textContent = `DB: ${h.database} | Active: ${h.active_slots}/2 | Queued: ${h.queued_runs}`;
+      els.healthPill.className = `pill ${h.status === "ok" ? "pill-ok" : "pill-err"}`;
+    } else {
       els.healthPill.textContent = "Disconnected";
       els.healthPill.className = "pill pill-err";
+    }
+
+    if (rRes.status === "fulfilled" && els.sessionsList && els.sessionsCount) {
+      const rData = rRes.value;
+      const bySession = new Map();
+      for (const run of rData.runs || []) {
+        const sid = run.session_id || run.run_id;
+        if (!bySession.has(sid)) {
+          bySession.set(sid, {
+            sessionId: sid,
+            latestQuestion: run.question,
+            latestStatus: run.status,
+            count: 1,
+          });
+        } else {
+          bySession.get(sid).count += 1;
+        }
+      }
+      const sessions = Array.from(bySession.values());
+      els.sessionsCount.textContent = String(sessions.length);
+      els.sessionsList.innerHTML = sessions.length
+        ? sessions
+            .map(
+              (s) =>
+                `<div class="list-item clickable ${s.sessionId === activeSessionId ? "active-session" : ""}" data-session-id="${esc(s.sessionId)}">
+                   <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"><strong>${esc(s.latestQuestion)}</strong></div>
+                   <div class="muted mono">
+                     <span class="pill ${statusPillClass(s.latestStatus)}">${esc(s.latestStatus)}</span>
+                     ${s.count} turn${s.count > 1 ? "s" : ""} · ${esc(s.sessionId.slice(0, 14))}
+                   </div>
+                 </div>`
+            )
+            .join("")
+        : `<div class="muted" style="font-size:12px;">No saved chats yet.</div>`;
+    }
+
+    if (sRes.status === "fulfilled" && els.slotsList) {
+      const s = sRes.value;
+      els.slotsList.innerHTML = (s.slots || [])
+        .map(
+          (slot) =>
+            `<div class="list-item">
+               <strong>Slot ${slot.slot_id}</strong>:
+               ${slot.run_id ? `<span class="pill pill-info">BUSY</span> <span class="mono">${esc(slot.run_id)}</span>` : `<span class="pill pill-ok">FREE</span>`}
+             </div>`
+        )
+        .join("");
+    }
+
+    if (kRes.status === "fulfilled") {
+      const k = kRes.value;
+      cachedKbArticles = k.articles || [];
+      renderKbList();
+    }
+
+    if (dRes.status === "fulfilled" && els.receiverMode && els.deliveriesList) {
+      const d = dRes.value;
+      els.receiverMode.textContent =
+        d.mode === "fail_next_n" ? `fail next ${d.remaining_failures}` : d.mode;
+      els.receiverMode.className = `pill ${d.mode === "healthy" ? "pill-ok" : "pill-err"}`;
+      const list = d.deliveries || [];
+      els.deliveriesList.innerHTML = list.length
+        ? list
+            .slice(0, 12)
+            .map(
+              (item) =>
+                `<div class="list-item">
+                   <span class="pill ${item.http_status === 200 ? "pill-ok" : "pill-err"}">${item.http_status}</span>
+                   <span class="pill ${item.signature_valid ? "pill-ok" : "pill-err"}">${item.signature_valid ? "HMAC OK" : "HMAC BAD"}</span>
+                   <span class="mono">${esc(item.run_id || "")}</span>
+                 </div>`
+            )
+            .join("")
+        : `<div class="muted" style="font-size:12px;">No deliveries yet.</div>`;
     }
   }
 
@@ -829,5 +848,6 @@
   updateSessionBadge();
   resetDraftRequestId();
   updateComposerPlaceholder();
+  refreshSystemPanels();
   loadSession(activeSessionId);
 })();
